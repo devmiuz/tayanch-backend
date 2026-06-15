@@ -1,0 +1,12 @@
+# Tayanch backend — pinned, minimal dependency surface.
+fastapi==0.115.6
+uvicorn[standard]==0.34.0
+pydantic==2.10.4
+pydantic-settings==2.7.1
+PyJWT==2.10.1
+argon2-cffi==23.1.0       # Pillar 14 — Argon2id password hashing
+cryptography==44.0.0      # Pillar 7 — RSA-OAEP password decryption in transit
+Pillow==11.1.0            # Pillar 6 — image re-encoding / EXIF stripping
+python-multipart==0.0.20  # multipart parsing for the report-image upload
+SQLAlchemy==2.0.36        # server persistence (PostgreSQL); unused when running in-memory
+psycopg[binary]==3.2.3    # PostgreSQL driver — only imported when DATABASE_URL is set

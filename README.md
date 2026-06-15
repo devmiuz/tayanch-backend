@@ -1,0 +1,143 @@
+# Tayanch — FastAPI Backend
+
+The real server behind the Tayanch ecosystem. It serves **two clients** from one
+API:
+
+1. **Android candidate app** (Jetpack Compose) — drop-in replacement for the
+   app's Ktor `MockEngine`. Every endpoint, JSON field name and status code
+   matches the app's `data/dto/*.kt` contract, so going live is the one-line
+   engine swap the app README describes (plus an `Authorization` header — see the
+   top-level README).
+2. **React interviewer portal** — the mock-interview queue + Agora evaluation
+   room (`/api/v1/interviewer/*`).
+
+## Stack
+
+| Layer | Choice |
+|------|--------|
+| Framework | FastAPI + Starlette |
+| Auth | PyJWT (dual access/refresh), Argon2id (`argon2-cffi`) |
+| Realtime | native WebSocket (1v1 battle) |
+| Video | Agora AccessToken2 (`007`) builder, dev fallback |
+| Data | in-memory store (ConcurrentHashMap-style, per the requirements) |
+
+## Run
+
+```bash
+cd backend
+./run.sh                       # creates .venv, installs deps, starts uvicorn
+# → http://localhost:8000   (Swagger UI: http://localhost:8000/docs)
+```
+
+Requires Python 3.9+. Manual alternative:
+
+```bash
+python3 -m venv .venv && source .venv/bin/activate
+pip install -r requirements.txt
+uvicorn app.main:app --reload --port 8000
+```
+
+Configuration is via environment variables (see `.env.example`); all have
+dev-safe defaults, so zero setup is required to start.
+
+## Storage backend (local vs server)
+
+The data layer is environment-selected (`app/db/store.py → _select_storage()`):
+
+| Environment | Condition | Backend |
+|-------------|-----------|---------|
+| Local / dev | `DATABASE_URL` **unset** | In-memory store (`InMemoryStorage`) — zero setup |
+| Server | `DATABASE_URL` **set** | PostgreSQL via SQLAlchemy (`app/db/pg.py`) |
+
+Both implement the same `Storage` interface, so routers/endpoints are identical
+either way. To run against PostgreSQL on the server:
+
+```bash
+export DATABASE_URL=postgresql://user:password@host:5432/tayanch
+./run.sh   # tables are auto-created and the demo dataset is seeded on first boot
+```
+
+`DATABASE_URL` is read directly (no `TAYANCH_` prefix), per 12-factor convention.
+Tables: `users`, `interview_requests`, `vacancies`, `majors`. The same code is
+dialect-portable (it can also run on SQLite for tests). State changes persist via
+explicit `save_user` / `save_request` calls in the routers.
+
+## Demo accounts
+
+| Role | Phone | Password |
+|------|-------|----------|
+| Candidate | `+998901234567` | `Tayanch2026!` |
+| Interviewer | `+998900000000` | `Interview2026!` |
+
+The candidate boots seeded to match the app's mock state (Strong Junior, 1180 XP)
+and already has one pending mock-interview request in the interviewer queue.
+
+## Endpoints (all under `/api/v1`, all require a Bearer token)
+
+Candidate app contract — identical paths to `ApiRoutes.kt`:
+
+| Method | Path | Purpose |
+|--------|------|---------|
+| GET | `/auth/public-key` | RSA public key for password sealing (Pillar 7) |
+| POST | `/auth/register` · `/auth/login` · `/auth/refresh` | dual-token auth + rotation; RSA-OAEP decrypt + HIBP breach gate |
+| GET | `/majors` · `/interests?page=` | onboarding (AI-gen fallback) |
+| POST | `/onboarding` | save profile (major dedup + sanitize) |
+| GET | `/users/me` · `/leaderboard?scope=` | profile / rankings (server-authority) |
+| GET | `/roadmap` · `/content/{id}` | learning roadmap + content |
+| GET | `/quiz/grade?qid&opts&input&ms` | **Zero-Trust grading** |
+| POST | `/quiz/report` | flagged-question screenshot (image sanitizer) |
+| GET | `/career/hub` | arena/mock/assignment status |
+| POST | `/career/assignment/submit` · `/career/mock-interview/request` | capstone / interview gate |
+| POST | `/arena/find` · GET `/arena/deck` · WS `/arena/ws` | 1v1 battle |
+| GET | `/vacancies` · `/vacancies/{id}` · POST `/vacancies/apply` | job board |
+
+Interviewer portal (web only):
+
+| Method | Path | Purpose |
+|--------|------|---------|
+| POST | `/interviewer/login` | phone+password (INTERVIEWER role) |
+| GET | `/interviewer/requests` | live pending/accepted queue |
+| POST | `/interviewer/requests/{id}/accept` · `/reject` | open room (issues Agora token) / reject |
+| GET | `/interviewer/sessions/{id}` | candidate context + fresh Agora token |
+| POST | `/interviewer/sessions/{id}/score` | submit score+notes (assigned-only) |
+
+## Where each security pillar lives
+
+| # | Pillar | File |
+|---|--------|------|
+| 1 | SQLi/XSS input sanitization | `security/sanitizer.py` |
+| 3 | Zero-Trust grading (answer key server-only) | `services/grading.py`, `db/seed.py:ANSWER_KEY` |
+| 4 | Anti time-tampering (server time check) | `services/grading.py` |
+| 6 | Malicious-file defense (magic number + re-encode) | `security/images.py` |
+| 11 | Transport hardening headers / HTTPS posture | `main.py` (SecurityHeaders) |
+| 13 | HMAC request signing (anti-Postman) | `security/app_signature.py` |
+| 14 | Argon2id password hashing | `security/passwords.py` |
+| 15 | Single-session concurrency lock | `security/jwt_handler.py`, `security/deps.py` |
+| 16 | Dual-token + refresh rotation/reuse-detection | `security/jwt_handler.py`, `routers/auth.py` |
+| 17 | WebSocket masterclass (auth/origin/room/HMAC/replay) | `routers/arena.py`, `security/ws_security.py` |
+| 18 | Token-bucket rate limiting / anti-DDoS | `security/rate_limit.py` |
+| 21 | Password entropy gate | `security/passwords.py` |
+| — | IDOR-safe identity (from token) | `security/deps.py` |
+| — | Server-side state authority (XP/rank) | `routers/profile.py`, `db/store.py` |
+| — | Major dedup (Levenshtein) + AI interest gen | `services/matching.py` |
+| — | Agora ephemeral token negotiation | `services/agora.py` |
+
+## Toggling the HMAC gate (Pillar 13)
+
+Off by default so the current Android build (no signature header yet) keeps
+working. Flip it on to demo Postman-blocking:
+
+```bash
+TAYANCH_REQUIRE_APP_SIGNATURE=true ./run.sh
+```
+
+Then every request (except the interviewer portal + docs) must carry
+`X-App-Timestamp`, `X-App-Nonce`, and a valid `X-App-Signature`
+(`HMAC-SHA256(secret, "METHOD\npath\nts\nnonce")`).
+
+## Real Agora video
+
+Set `TAYANCH_AGORA_APP_ID` and `TAYANCH_AGORA_APP_CERTIFICATE` to issue
+production AccessToken2 tokens. Unset → clearly-labelled `DEV-AGORA-TOKEN`s with
+the same lifecycle, so the portal demonstrates token negotiation without an
+Agora account.
