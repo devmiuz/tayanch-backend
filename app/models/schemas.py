@@ -317,3 +317,32 @@ class AcceptResponse(BaseModel):
 class ScoreSubmitRequest(BaseModel):
     interview_score: int = Field(ge=0, le=100)
     notes: str = ""
+
+
+# ----------------------- Login audit + resume (Pillar 22/23) -----------------------
+class LoginEventDto(BaseModel):
+    ip: str
+    channel: str
+    success: bool
+    user_agent: str
+    created_at: str
+
+
+class ResumeInfoDto(BaseModel):
+    filename: str
+    content_type: str
+    size: int
+    sha256: str
+    uploaded_at: str
+
+
+# ----------------------- Password reset by SMS (Pillar 24) -----------------------
+class PasswordResetRequest(BaseModel):
+    phone_number: str
+
+
+class PasswordResetConfirm(BaseModel):
+    phone_number: str
+    code: str = Field(min_length=4, max_length=8)
+    new_password: str
+    enc: Optional[str] = None

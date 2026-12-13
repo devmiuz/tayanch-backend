@@ -58,7 +58,11 @@ export DATABASE_URL=postgresql://user:password@host:5432/tayanch
 ```
 
 `DATABASE_URL` is read directly (no `TAYANCH_` prefix), per 12-factor convention.
-Tables: `users`, `interview_requests`, `vacancies`, `majors`. The same code is
+Tables: `users`, `interview_requests`, `vacancies`, `majors`, `login_events`, `resumes`, `password_resets`.
+Personal data in `users` (phone, expected salary) is encrypted twice — AES-256-GCM
+in FastAPI, then pgcrypto `pgp_sym_encrypt` in PostgreSQL — and phones are looked
+up through an HMAC blind index. A database created by an older build is migrated
+to the encrypted columns automatically on first boot. The same code is
 dialect-portable (it can also run on SQLite for tests). State changes persist via
 explicit `save_user` / `save_request` calls in the routers.
 
@@ -80,6 +84,7 @@ Candidate app contract — identical paths to `ApiRoutes.kt`:
 |--------|------|---------|
 | GET | `/auth/public-key` | RSA public key for password sealing (Pillar 7) |
 | POST | `/auth/register` · `/auth/login` · `/auth/refresh` | dual-token auth + rotation; RSA-OAEP decrypt + HIBP breach gate |
+| POST | `/auth/password-reset/request` · `/auth/password-reset/confirm` | password reset by 6-digit SMS code |
 | GET | `/majors` · `/interests?page=` | onboarding (AI-gen fallback) |
 | POST | `/onboarding` | save profile (major dedup + sanitize) |
 | GET | `/users/me` · `/leaderboard?scope=` | profile / rankings (server-authority) |
@@ -90,6 +95,8 @@ Candidate app contract — identical paths to `ApiRoutes.kt`:
 | POST | `/career/assignment/submit` · `/career/mock-interview/request` | capstone / interview gate |
 | POST | `/arena/find` · GET `/arena/deck` · WS `/arena/ws` | 1v1 battle |
 | GET | `/vacancies` · `/vacancies/{id}` · POST `/vacancies/apply` | job board |
+| POST · GET · DELETE | `/users/me/resume` (+ GET `/users/me/resume/info`) | PDF resume, stored AES-256-GCM encrypted |
+| GET | `/users/me/logins` | own last 10 sign-ins (IP, channel, time) |
 
 Interviewer portal (web only):
 
@@ -100,6 +107,7 @@ Interviewer portal (web only):
 | POST | `/interviewer/requests/{id}/accept` · `/reject` | open room (issues Agora token) / reject |
 | GET | `/interviewer/sessions/{id}` | candidate context + fresh Agora token |
 | POST | `/interviewer/sessions/{id}/score` | submit score+notes (assigned-only) |
+| GET | `/interviewer/sessions/{id}/resume` | candidate's resume, decrypted (assigned-only) |
 
 ## Where each security pillar lives
 
@@ -117,6 +125,9 @@ Interviewer portal (web only):
 | 17 | WebSocket masterclass (auth/origin/room/HMAC/replay) | `routers/arena.py`, `security/ws_security.py` |
 | 18 | Token-bucket rate limiting / anti-DDoS | `security/rate_limit.py` |
 | 21 | Password entropy gate | `security/passwords.py` |
+| 22 | Two-layer PII encryption (AES-256-GCM + pgcrypto), blind index, encrypted resumes | `security/field_crypto.py`, `db/pg.py`, `routers/resume.py` |
+| 23 | Login audit log (IP, UA, time) + brute-force lockout | `security/audit.py` |
+| 24 | SMS password reset: CSPRNG code, HMAC-stored, 5 min TTL, 5 guesses, 3 sends/15 min, no enumeration, sessions revoked | `security/otp.py`, `services/sms.py`, `routers/auth.py` |
 | — | IDOR-safe identity (from token) | `security/deps.py` |
 | — | Server-side state authority (XP/rank) | `routers/profile.py`, `db/store.py` |
 | — | Major dedup (Levenshtein) + AI interest gen | `services/matching.py` |

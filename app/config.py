@@ -23,6 +23,24 @@ class Settings(BaseSettings):
     rate_capacity: int = 60          # burst size
     rate_refill_per_sec: float = 1.0  # sustained requests/sec per client
 
+    # Pillar 23 — login audit log + brute-force lockout
+    login_max_failures: int = 5       # failed attempts allowed per phone...
+    login_lockout_min: int = 15       # ...within this many minutes
+    trust_proxy_headers: bool = False  # read X-Forwarded-For only behind a trusted proxy
+
+    # Pillar 24 — password reset by SMS one-time code
+    otp_ttl_min: int = 5              # code lifetime
+    otp_max_attempts: int = 5         # guesses per code
+    otp_max_sends: int = 3            # codes per number...
+    otp_send_window_min: int = 15     # ...per this many minutes
+    sms_provider: str = "console"     # console | eskiz
+    eskiz_email: str = ""
+    eskiz_password: str = ""
+    eskiz_from: str = "4546"
+
+    # Resume upload (PDF, stored AES-256-GCM encrypted)
+    resume_max_bytes: int = 5 * 1024 * 1024
+
     # Agora (1-to-1 mock interview video)
     agora_app_id: str = ""
     agora_app_certificate: str = ""

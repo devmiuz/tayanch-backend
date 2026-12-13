@@ -7,14 +7,16 @@ route requires an INTERVIEWER-role JWT; scoring additionally checks the submitte
 is the interviewer actually assigned to that room (server-side authorization)."""
 from __future__ import annotations
 
-from fastapi import APIRouter, Depends, HTTPException, status
+from fastapi import APIRouter, Depends, HTTPException, Request, status
+from fastapi.responses import Response
 
 from app.db.store import User, store
 from app.models.schemas import (
     AcceptResponse, AuthResponse, InterviewerLoginRequest, InterviewRequestDto,
     ScoreSubmitRequest, SimpleStatusResponse,
 )
-from app.security import jwt_handler
+from app.security import audit, jwt_handler
+from app.security.field_crypto import decrypt_file
 from app.security.deps import require_interviewer
 from app.security.passwords import verify_password
 from app.security.sanitizer import sanitize_text
@@ -42,10 +44,14 @@ def _req_to_dto(req) -> InterviewRequestDto:
 
 
 @router.post("/login", response_model=AuthResponse)
-def login(req: InterviewerLoginRequest) -> AuthResponse:
-    user = store.by_phone(req.phone_number.strip())
+def login(req: InterviewerLoginRequest, request: Request) -> AuthResponse:
+    phone = req.phone_number.strip()
+    audit.ensure_not_locked(phone)             # Pillar 23 — brute-force lockout
+    user = store.by_phone(phone)
     if user is None or user.role != "INTERVIEWER" or not verify_password(req.password, user.password_hash):
+        audit.record_login(request, phone, False, "portal", user.id if user else None, "bad_credentials")
         raise HTTPException(status.HTTP_401_UNAUTHORIZED, "Telefon yoki parol noto'g'ri")
+    audit.record_login(request, phone, True, "portal", user.id)
     sid = jwt_handler.new_session_id()
     user.active_sid = sid                      # single-session for the portal too
     access = jwt_handler.issue_access(user.id, user.role, sid)
@@ -125,3 +131,22 @@ def submit_score(request_id: str, body: ScoreSubmitRequest, user: User = Depends
     candidate.interview_score = body.interview_score
     store.save_user(candidate)
     return SimpleStatusResponse(status="COMPLETED", message="Baho saqlandi")
+
+
+@router.get("/sessions/{request_id}/resume")
+def candidate_resume(request_id: str, user: User = Depends(require_interviewer)) -> Response:
+    """The candidate's CV, decrypted on the fly for the interviewer assigned to
+    this room only (server-side authorization, no IDOR via candidate id)."""
+    req = store.get_request(request_id)
+    if req is None or req.status not in ("ACCEPTED", "COMPLETED"):
+        raise HTTPException(status.HTTP_404_NOT_FOUND, "Faol sessiya topilmadi")
+    if req.interviewer_id != user.id:
+        raise HTTPException(status.HTTP_403_FORBIDDEN, "Bu sessiya boshqa tekshiruvchiga biriktirilgan")
+    resume = store.get_resume(req.candidate_id)
+    if resume is None:
+        raise HTTPException(status.HTTP_404_NOT_FOUND, "Nomzod rezyume yuklamagan")
+    data = decrypt_file(resume.blob, resume.user_id)
+    return Response(content=data, media_type=resume.content_type, headers={
+        "Content-Disposition": f'attachment; filename="{resume.filename}"',
+        "Cache-Control": "no-store",
+    })

@@ -17,7 +17,7 @@ import threading
 import uuid
 from abc import ABC, abstractmethod
 from dataclasses import dataclass, field
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from typing import List, Optional
 
 from app.db import seed
@@ -77,6 +77,43 @@ class InterviewRequest:
     requested_at: str = field(default_factory=_now_iso)
     interview_score: Optional[int] = None
     notes: str = ""
+
+
+@dataclass
+class LoginEvent:
+    """One row of the authentication audit log (who, from where, when, outcome)."""
+    phone_index: str                   # blind index — the log never holds the raw number
+    ip: str
+    success: bool
+    user_id: Optional[str] = None      # None when the phone is not registered
+    channel: str = "app"               # app | portal | reset
+    user_agent: str = ""
+    reason: str = ""
+    created_at: datetime = field(default_factory=lambda: datetime.now(timezone.utc))
+    id: str = field(default_factory=lambda: uuid.uuid4().hex)
+
+
+@dataclass
+class Resume:
+    """A candidate's CV. `blob` is AES-256-GCM ciphertext (security/field_crypto)."""
+    user_id: str
+    filename: str
+    content_type: str
+    size: int
+    sha256: str
+    blob: bytes
+    uploaded_at: datetime = field(default_factory=lambda: datetime.now(timezone.utc))
+
+
+@dataclass
+class PasswordReset:
+    """Pending SMS reset for one phone (keyed by blind index, never the number)."""
+    phone_index: str
+    window_start: datetime
+    sends: int = 0
+    code_hash: Optional[str] = None    # HMAC of the code; None for unknown numbers
+    expires_at: Optional[datetime] = None
+    attempts: int = 0
 
 
 # ------------------------------- interface -----------------------------------
@@ -139,6 +176,33 @@ class Storage(ABC):
     @abstractmethod
     def delete_vacancy(self, vacancy_id: str) -> bool: ...
 
+    # login audit log
+    @abstractmethod
+    def add_login_event(self, event: LoginEvent) -> None: ...
+    @abstractmethod
+    def login_events_for(self, user_id: str, limit: int = 10) -> List[LoginEvent]: ...
+    @abstractmethod
+    def failed_logins_since(self, phone_index: str, since: datetime) -> int: ...
+
+    def recent_failures(self, phone_index: str, minutes: int) -> int:
+        return self.failed_logins_since(phone_index, datetime.now(timezone.utc) - timedelta(minutes=minutes))
+
+    # password resets (SMS one-time codes)
+    @abstractmethod
+    def get_reset(self, phone_index: str) -> Optional[PasswordReset]: ...
+    @abstractmethod
+    def put_reset(self, reset: PasswordReset) -> None: ...
+    @abstractmethod
+    def delete_reset(self, phone_index: str) -> None: ...
+
+    # resumes (encrypted files)
+    @abstractmethod
+    def put_resume(self, resume: Resume) -> None: ...
+    @abstractmethod
+    def get_resume(self, user_id: str) -> Optional[Resume]: ...
+    @abstractmethod
+    def delete_resume(self, user_id: str) -> bool: ...
+
 
 # --------------------------- shared seeding ----------------------------------
 def seed_initial(storage: Storage) -> None:
@@ -186,6 +250,9 @@ class InMemoryStorage(Storage):
         self._requests: dict[str, InterviewRequest] = {}
         self._vacancies: dict[str, dict] = {}
         self._majors: List[dict] = []
+        self._logins: List[LoginEvent] = []
+        self._resumes: dict[str, Resume] = {}
+        self._resets: dict[str, PasswordReset] = {}
         seed_initial(self)
 
     def by_phone(self, phone):
@@ -236,6 +303,37 @@ class InMemoryStorage(Storage):
 
     def delete_vacancy(self, vacancy_id):
         return self._vacancies.pop(vacancy_id, None) is not None
+
+    def add_login_event(self, event):
+        with self._lock:
+            self._logins.append(event)
+
+    def login_events_for(self, user_id, limit=10):
+        rows = [e for e in self._logins if e.user_id == user_id]
+        return sorted(rows, key=lambda e: e.created_at, reverse=True)[:limit]
+
+    def failed_logins_since(self, phone_index, since):
+        return sum(1 for e in self._logins
+                   if e.phone_index == phone_index and not e.success
+                   and e.channel != "reset" and e.created_at >= since)
+
+    def get_reset(self, phone_index):
+        return self._resets.get(phone_index)
+
+    def put_reset(self, reset):
+        self._resets[reset.phone_index] = reset
+
+    def delete_reset(self, phone_index):
+        self._resets.pop(phone_index, None)
+
+    def put_resume(self, resume):
+        self._resumes[resume.user_id] = resume
+
+    def get_resume(self, user_id):
+        return self._resumes.get(user_id)
+
+    def delete_resume(self, user_id):
+        return self._resumes.pop(user_id, None) is not None
 
 
 # ------------------------------- selection -----------------------------------
