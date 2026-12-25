@@ -66,6 +66,48 @@ to the encrypted columns automatically on first boot. The same code is
 dialect-portable (it can also run on SQLite for tests). State changes persist via
 explicit `save_user` / `save_request` calls in the routers.
 
+## Docker
+
+`docker-compose.yml` starts three containers: Caddy (HTTPS, the only one exposed)
+-> FastAPI -> PostgreSQL 16 with pgcrypto.
+
+```bash
+./deploy/make-env.sh                  # or: ./deploy/make-env.sh api.example.uz
+docker compose up -d --build
+curl -k https://localhost/health
+```
+
+`make-env.sh` writes `.env` with random keys and never overwrites an existing one.
+Keep a backup of `.env`: without the keys the encrypted data cannot be read.
+With a real domain Caddy obtains a Let's Encrypt certificate by itself.
+
+The demo accounts below are seeded on first boot. Change their passwords before
+the server is opened to real users.
+
+## Tests
+
+```bash
+pip install -r requirements-dev.txt
+python -m pytest                                      # in-memory store
+DATABASE_URL=sqlite:///./test.db python -m pytest     # SQL store
+```
+
+`tests/test_security.py` covers scenarios T-1 ... T-17 from the thesis (table 3.2).
+
+## CI/CD
+
+`.github/workflows/ci-cd.yml`: tests on in-memory, SQLite and PostgreSQL storage ->
+image build and a login through HTTPS -> deployment to EC2 over SSH (only `main`).
+
+Deployment is off until the server exists. To turn it on:
+
+1. On the EC2 host install Docker with the compose plugin and rsync, open ports 80
+   and 443, create `~/tayanch-backend` and put `.env` there.
+2. In GitHub, Settings -> Secrets and variables -> Actions, add the secrets
+   `EC2_HOST`, `EC2_USER`, `EC2_SSH_KEY`, `EC2_KNOWN_HOSTS` (output of
+   `ssh-keyscan <host>`, compare the fingerprint with the server's own).
+3. Add the variable `DEPLOY_ENABLED` = `true`.
+
 ## Demo accounts
 
 | Role | Phone | Password |

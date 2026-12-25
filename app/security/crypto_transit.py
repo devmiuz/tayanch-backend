@@ -17,13 +17,16 @@ from __future__ import annotations
 
 import base64
 import hashlib
+import os
 from pathlib import Path
 
 from cryptography.hazmat.primitives import hashes, serialization
 from cryptography.hazmat.primitives.asymmetric import padding, rsa
 from cryptography.hazmat.primitives.asymmetric.rsa import RSAPrivateKey
 
-_KEY_PATH = Path(__file__).resolve().parent.parent.parent / "rsa_private_key.pem"
+# In Docker the key lives on a volume so it survives image rebuilds.
+_KEY_PATH = Path(os.getenv("TAYANCH_RSA_KEY_PATH", "").strip()
+                 or Path(__file__).resolve().parent.parent.parent / "rsa_private_key.pem")
 _OAEP = padding.OAEP(
     mgf=padding.MGF1(algorithm=hashes.SHA256()),
     algorithm=hashes.SHA256(),

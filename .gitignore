@@ -7,3 +7,6 @@ __pycache__/
 .pytest_cache/
 rsa_private_key.pem
 .keys/
+
+# Test database
+test.db

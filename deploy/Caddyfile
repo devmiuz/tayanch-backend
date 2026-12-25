@@ -1,0 +1,8 @@
+# A real domain gets a Let's Encrypt certificate automatically; "localhost"
+# gets a self-signed one. WebSocket upgrades (Arena) are proxied as well.
+{$DOMAIN} {
+	request_body {
+		max_size 10MB
+	}
+	reverse_proxy api:8000
+}

@@ -1,0 +1,92 @@
+name: CI/CD
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    name: Tests (${{ matrix.storage }})
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - storage: memory
+            url: ""
+          - storage: sqlite
+            url: sqlite:///./test.db
+          - storage: postgres
+            url: postgresql://tayanch:ci-only@localhost:5432/tayanch
+    services:
+      postgres:
+        image: postgres:16-alpine
+        env:
+          POSTGRES_DB: tayanch
+          POSTGRES_USER: tayanch
+          POSTGRES_PASSWORD: ci-only
+        ports: ["5432:5432"]
+        options: >-
+          --health-cmd "pg_isready -U tayanch"
+          --health-interval 5s --health-timeout 3s --health-retries 10
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: pip
+          cache-dependency-path: requirements*.txt
+      - run: pip install -r requirements-dev.txt
+      - run: python -m pytest -q
+        env:
+          DATABASE_URL: ${{ matrix.url }}
+
+  docker:
+    name: Build image and start the stack
+    needs: test
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - run: ./deploy/make-env.sh
+      - run: docker compose up -d --build --wait --wait-timeout 180
+      - name: Check HTTPS and login through the proxy
+        run: |
+          curl -ksf --retry 10 --retry-delay 2 --retry-all-errors https://localhost/health
+          curl -ksf https://localhost/api/v1/auth/login \
+            -H 'Content-Type: application/json' \
+            -d '{"phone_number":"+998901234567","password":"Tayanch2026!"}' -o /dev/null
+      - if: failure()
+        run: docker compose logs --tail=100
+
+  # Runs only after the EC2 server is ready: set the repository variable
+  # DEPLOY_ENABLED=true and the secrets listed in README.md.
+  deploy:
+    name: Deploy to EC2
+    needs: docker
+    if: github.ref == 'refs/heads/main' && github.event_name != 'pull_request' && vars.DEPLOY_ENABLED == 'true'
+    runs-on: ubuntu-latest
+    concurrency: production
+    steps:
+      - uses: actions/checkout@v4
+      - name: Set up SSH
+        env:
+          SSH_KEY: ${{ secrets.EC2_SSH_KEY }}
+          KNOWN_HOSTS: ${{ secrets.EC2_KNOWN_HOSTS }}
+        run: |
+          install -d -m 700 ~/.ssh
+          (umask 077; printf '%s\n' "$SSH_KEY" > ~/.ssh/id_deploy)
+          printf '%s\n' "$KNOWN_HOSTS" > ~/.ssh/known_hosts
+      - name: Copy the code and restart the containers
+        env:
+          TARGET: ${{ secrets.EC2_USER }}@${{ secrets.EC2_HOST }}
+        run: |
+          # .env stays on the server and is never touched from here.
+          rsync -az --delete --exclude .git --exclude .env \
+            -e "ssh -i ~/.ssh/id_deploy" ./ "$TARGET:tayanch-backend/"
+          ssh -i ~/.ssh/id_deploy "$TARGET" \
+            "cd tayanch-backend && docker compose up -d --build --wait --wait-timeout 180"

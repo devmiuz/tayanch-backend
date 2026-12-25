@@ -1,0 +1,7 @@
+# Allow-list: only what the image needs, so keys and .env can never leak in.
+*
+!requirements.txt
+!app/
+**/__pycache__/
+**/*.pyc
+**/.DS_Store

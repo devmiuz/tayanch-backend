@@ -1,0 +1,70 @@
+# HTTPS (Caddy) -> FastAPI -> PostgreSQL. Only Caddy is reachable from outside.
+#   ./deploy/make-env.sh && docker compose up -d --build
+name: tayanch
+
+services:
+  db:
+    image: postgres:16-alpine
+    restart: unless-stopped
+    environment:
+      POSTGRES_DB: tayanch
+      POSTGRES_USER: tayanch
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?run deploy/make-env.sh first}
+    volumes:
+      - db-data:/var/lib/postgresql/data
+    networks: [internal]
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U tayanch -d tayanch"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+
+  api:
+    build: .
+    image: tayanch-backend
+    restart: unless-stopped
+    depends_on:
+      db:
+        condition: service_healthy
+    env_file: .env
+    environment:
+      DATABASE_URL: postgresql://tayanch:${POSTGRES_PASSWORD}@db:5432/tayanch
+      TAYANCH_MASTER_KEY: ${TAYANCH_MASTER_KEY:?run deploy/make-env.sh first}
+      TAYANCH_DB_KEY: ${TAYANCH_DB_KEY:?run deploy/make-env.sh first}
+      TAYANCH_JWT_SECRET: ${TAYANCH_JWT_SECRET:?run deploy/make-env.sh first}
+      # Port 8000 is not published, so forwarded headers can only come from Caddy.
+      TAYANCH_TRUST_PROXY_HEADERS: "true"
+      FORWARDED_ALLOW_IPS: "*"
+    volumes:
+      - api-keys:/data
+    networks: [internal, edge]
+    read_only: true
+    tmpfs: [/tmp]
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+
+  proxy:
+    image: caddy:2-alpine
+    restart: unless-stopped
+    depends_on:
+      api:
+        condition: service_healthy
+    environment:
+      DOMAIN: ${DOMAIN:-localhost}
+    ports:
+      - "80:80"
+      - "443:443"
+    volumes:
+      - ./deploy/Caddyfile:/etc/caddy/Caddyfile:ro
+      - caddy-data:/data
+    networks: [edge]
+
+networks:
+  internal:
+    internal: true
+  edge:
+
+volumes:
+  db-data:
+  api-keys:
+  caddy-data:
