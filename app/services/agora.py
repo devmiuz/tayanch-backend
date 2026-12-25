@@ -22,6 +22,10 @@ import zlib
 
 from app.config import settings
 
+# The two legs of the call. Fixed uids: a token minted for one leg cannot join as the other.
+INTERVIEWER_UID = 1001
+CANDIDATE_UID = 2002
+
 _VERSION = "007"
 _RTC_SERVICE = 1
 # RTC privileges
@@ -56,14 +60,14 @@ def _build_access_token2(channel: str, uid: int, ttl_sec: int) -> str:
     issue_ts = int(time.time())
     expire = ttl_sec
     salt = secrets.randbelow(99_999_999) + 1
-    privilege_expire = issue_ts + ttl_sec
 
     # RTC service: join + publish privileges, scoped to this channel + uid.
+    # Like `expire`, a privilege lifetime is in seconds from issue_ts, not a date.
     privs = {
-        _JOIN_CHANNEL: privilege_expire,
-        _PUBLISH_AUDIO: privilege_expire,
-        _PUBLISH_VIDEO: privilege_expire,
-        _PUBLISH_DATA: privilege_expire,
+        _JOIN_CHANNEL: ttl_sec,
+        _PUBLISH_AUDIO: ttl_sec,
+        _PUBLISH_VIDEO: ttl_sec,
+        _PUBLISH_DATA: ttl_sec,
     }
     service = (
         _u16(_RTC_SERVICE)

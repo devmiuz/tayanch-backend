@@ -1,13 +1,19 @@
 """Security scenarios T-1 ... T-17 (table 3.2 of the thesis)."""
+import base64
 import itertools
 import os
 import re
+import struct
 import uuid
+import zlib
+from concurrent.futures import ThreadPoolExecutor
+from datetime import datetime, timedelta, timezone
 
 import pytest
 import sqlalchemy as sa
 
 from app.db.store import store
+from app.services import agora, grading
 
 PASSWORD = "Kuchli-Parol-2026!"
 PDF = b"%PDF-1.4\n1 0 obj<</Type/Catalog>>endobj\ntrailer<</Root 1 0 R>>\n%%EOF"
@@ -165,3 +171,159 @@ def test_t17_reset_revokes_old_password_and_sessions(client, sms):
     assert client.get("/api/v1/users/me", headers=auth).status_code == 401
     assert login(client, phone, PASSWORD).status_code == 401
     assert login(client, phone, "Yangi-Parol-2027!").status_code == 200
+
+
+# ---- quiz XP: only the first attempt at a question counts ----
+def start(client, auth, qid):
+    assert client.post("/api/v1/quiz/start", headers=auth, params={"qid": qid}).status_code == 200
+
+
+def grade(client, auth, qid, begin=True, **params):
+    if begin:
+        start(client, auth, qid)
+    resp = client.get("/api/v1/quiz/grade", headers=auth, params={"qid": qid, **params})
+    assert resp.status_code == 200, resp.text
+    return resp.json()
+
+
+def test_t18_repeated_correct_answer_earns_xp_once(client):
+    _, auth = register(client)
+    first = grade(client, auth, "q-auth-1", opts="C")
+    assert (first["xp_earned"], first["new_total_xp"]) == (12, 12)
+    for _ in range(3):
+        again = grade(client, auth, "q-auth-1", opts="C")
+        assert (again["is_correct"], again["xp_earned"], again["new_total_xp"]) == (True, 0, 12)
+    assert grade(client, auth, "q-auth-3", opts="F")["new_total_xp"] == 22   # other questions still count
+
+
+def test_t19_no_xp_after_wrong_answer_revealed_the_key(client):
+    _, auth = register(client)
+    wrong = grade(client, auth, "q-auth-1", opts="A")
+    assert wrong["correct_option_ids"] == ["C"]
+    assert grade(client, auth, "q-auth-1", opts="C")["new_total_xp"] == 0
+
+
+def test_t20_parallel_submissions_earn_xp_once(client):
+    phone, _ = register(client)
+    uid = store.by_phone(phone).id
+    grading.start(store.by_id(uid), "q-auth-1")
+    with ThreadPoolExecutor(8) as pool:
+        results = list(pool.map(lambda _: store.record_attempt(uid, "q-auth-1", 12), range(24)))
+    assert [r for r in results if r is not None] == [12]
+    assert store.by_id(uid).current_xp == 12
+
+
+def test_t21_attempts_are_per_user(client):
+    (_, a), (_, b) = register(client), register(client)
+    assert grade(client, a, "q-auth-1", opts="C")["xp_earned"] == 12
+    assert grade(client, b, "q-auth-1", opts="C")["xp_earned"] == 12
+
+
+# ---- quiz time is measured by the server ----
+def later(monkeypatch, seconds):
+    now = datetime.now(timezone.utc) + timedelta(seconds=seconds)
+    monkeypatch.setattr(grading, "_now", lambda: now)
+
+
+def test_t22_late_answer_earns_nothing_whatever_the_client_claims(client, monkeypatch):
+    _, auth = register(client)
+    start(client, auth, "q-auth-1")                                           # 25 s + 4 s grace
+    later(monkeypatch, 60)
+    late = grade(client, auth, "q-auth-1", begin=False, opts="C", ms=1000)    # forged duration
+    assert (late["is_correct"], late["xp_earned"], late["new_total_xp"]) == (False, 0, 0)
+
+
+def test_t23_reopening_a_question_does_not_reset_the_timer(client, monkeypatch):
+    _, auth = register(client)
+    start(client, auth, "q-auth-1")
+    later(monkeypatch, 60)
+    assert grade(client, auth, "q-auth-1", opts="C")["xp_earned"] == 0
+
+
+def test_t24_answer_within_time_counts(client, monkeypatch):
+    _, auth = register(client)
+    start(client, auth, "q-auth-1")
+    later(monkeypatch, 20)
+    assert grade(client, auth, "q-auth-1", begin=False, opts="C")["xp_earned"] == 12
+
+
+def test_t25_question_must_be_started(client):
+    _, auth = register(client)
+    params = {"qid": "q-auth-1", "opts": "C"}
+    assert client.get("/api/v1/quiz/grade", headers=auth, params=params).status_code == 400
+    assert client.post("/api/v1/quiz/start", headers=auth, params={"qid": "yoq"}).status_code == 404
+    assert client.post("/api/v1/quiz/start", params={"qid": "q-auth-1"}).status_code == 401
+    assert grade(client, auth, "q-auth-1", opts="C")["xp_earned"] == 12       # the refusal cost nothing
+
+
+
+def test_t26_arena_questions_are_hidden_outside_a_battle(client):
+    _, auth = register(client)
+    assert client.get("/api/v1/content/battle-deck", headers=auth).status_code == 404
+    assert client.post("/api/v1/quiz/start", headers=auth, params={"qid": "q-bat-1"}).status_code == 404
+    assert client.get("/api/v1/quiz/grade", headers=auth, params={"qid": "q-bat-1", "opts": "A"}).status_code == 400
+
+
+def test_t27_question_text_is_revealed_only_when_it_starts(client):
+    _, auth = register(client)
+    for quiz in ("quiz-auth", "quiz-xss", "quiz-global"):
+        body = client.get(f"/api/v1/content/{quiz}", headers=auth).json()
+        assert body["question_ids"] and "questions" not in body
+        for qid in body["question_ids"]:
+            text = grading._question(qid)["text"]
+            assert text not in str(body)
+            shown = client.post("/api/v1/quiz/start", headers=auth, params={"qid": qid}).json()
+            assert shown["text"] == text and "correct" not in str(shown)
+
+
+def _interview(client):
+    """A fresh candidate with an open interview request."""
+    phone, auth = register(client)
+    user = store.by_phone(phone)
+    user.current_xp = 1200
+    store.save_user(user)
+    assert client.post("/api/v1/career/mock-interview/request", headers=auth).status_code == 200
+    return auth, store.latest_request_for(user.id).request_id
+
+
+def _session(client, auth):
+    return client.get("/api/v1/career/mock-interview/session", headers=auth).json()
+
+
+def test_t28_candidate_gets_a_video_token_only_after_accept(client):
+    auth, rid = _interview(client)
+    _, stranger = register(client)
+    waiting = _session(client, auth)
+    assert waiting["status"] == "PENDING" and waiting["agora_token"] is None
+
+    staff = portal(client)
+    room = client.post(f"/api/v1/interviewer/requests/{rid}/accept", headers=staff).json()
+    mine = _session(client, auth)
+    assert (mine["status"], mine["channel"]) == ("ACCEPTED", room["channel"])
+    assert mine["agora_token"] and mine["uid"] != room["uid"]        # same room, separate legs
+    assert _session(client, stranger) == {**dict.fromkeys(mine), "status": "NONE"}
+
+    client.post(f"/api/v1/interviewer/sessions/{rid}/score", headers=staff,
+                json={"interview_score": 80, "notes": ""})
+    done = _session(client, auth)
+    assert (done["status"], done["score"], done["agora_token"]) == ("COMPLETED", 80, None)
+
+
+def test_t29_repeated_requests_do_not_flood_the_queue(client):
+    auth, rid = _interview(client)
+    client.post("/api/v1/career/mock-interview/request", headers=auth)
+    mine = [r for r in store.list_requests() if r.candidate_id == store.get_request(rid).candidate_id]
+    assert len(mine) == 1
+
+
+def test_t30_agora_token_lifetime_is_relative(monkeypatch):
+    monkeypatch.setattr(agora.settings, "agora_app_id", "a" * 32)
+    monkeypatch.setattr(agora.settings, "agora_app_certificate", "b" * 32)
+    token = agora.issue_rtc_token("room", agora.CANDIDATE_UID)["token"]
+    raw = zlib.decompress(base64.b64decode(token[3:]))
+    body = raw[2 + 32:]                                # after the signature
+    expire = struct.unpack_from("<I", body, 2 + 32 + 4)[0]
+    count, = struct.unpack_from("<H", body, 2 + 32 + 12 + 2 + 2)
+    privileges = struct.unpack_from("<" + "HI" * count, body, 2 + 32 + 12 + 2 + 2 + 2)
+    assert expire == agora.settings.agora_token_ttl_sec
+    assert set(privileges[1::2]) == {expire}

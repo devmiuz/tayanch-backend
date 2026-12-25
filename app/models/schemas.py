@@ -6,9 +6,9 @@ Cross-reference: app/src/main/java/uz/tayanch/app/data/dto/*.kt
 """
 from __future__ import annotations
 
-from typing import List, Optional
+from typing import Annotated, List, Optional
 
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, BeforeValidator, Field, field_validator
 
 
 # ----------------------------- Auth (AuthDtos.kt) -----------------------------
@@ -192,7 +192,7 @@ class ContentDetailDto(BaseModel):
     url: Optional[str] = None
     estimated_minutes: int = 0
     flashcards: List[FlashcardDto] = Field(default_factory=list)
-    questions: List[QuizQuestionDto] = Field(default_factory=list)
+    question_ids: List[str] = Field(default_factory=list)   # texts come one by one from /quiz/start
 
 
 class QuizGradeResponse(BaseModel):
@@ -215,6 +215,18 @@ class MockInterviewStatusDto(BaseModel):
     available: bool
     reached_level: str
     pending_requests: int
+
+
+class InterviewSessionDto(BaseModel):
+    """The candidate's side of the interview. The Agora fields are filled only
+    while the request is ACCEPTED, i.e. the interviewer is waiting in the room."""
+    status: str                        # NONE | PENDING | ACCEPTED | REJECTED | COMPLETED
+    interviewer_name: Optional[str] = None
+    channel: Optional[str] = None
+    agora_token: Optional[str] = None
+    agora_app_id: Optional[str] = None
+    uid: Optional[int] = None
+    score: Optional[int] = None
 
 
 class AssignmentStatusDto(BaseModel):
@@ -247,11 +259,16 @@ class OpponentDto(BaseModel):
 
 
 # ----------------------------- Jobs (JobDtos.kt) ------------------------------
+def _legacy_salary(v):
+    """Vacancies saved before salaries became numbers hold text like "8 000 000 UZS"."""
+    return int("".join(c for c in v if c.isdigit()) or 0) if isinstance(v, str) else v
+
+
 class VacancyDto(BaseModel):
     id: str
     title: str
     company: str
-    salary: str
+    salary: Annotated[int, BeforeValidator(_legacy_salary)]    # UZS per month
     location: str
     type: str
     category: str
@@ -260,7 +277,9 @@ class VacancyDto(BaseModel):
     description: str = ""
     requirements: List[str] = Field(default_factory=list)
     posted_at: str = ""
+    logo_url: Optional[str] = None             # path on this server
     is_applied: bool = False
+    application_status: Optional[str] = None   # PENDING | ACCEPTED | REJECTED
 
 
 class VacancyListResponse(BaseModel):
@@ -276,14 +295,51 @@ class VacancyUpsertRequest(BaseModel):
     """Admin create/update payload (id is server-assigned, is_applied is derived)."""
     title: str
     company: str
-    salary: str = ""
-    location: str = ""
+    salary: int                                # UZS per month
+    location: str
     type: str = ""
     category: str = ""
     level: str = ""
     tags: List[str] = Field(default_factory=list)
     description: str = ""
-    requirements: List[str] = Field(default_factory=list)
+    requirements: List[str]
+
+    @field_validator("title", "company", "location")
+    @classmethod
+    def _filled(cls, v: str, info) -> str:
+        if not v.strip():
+            names = {"title": "Lavozim", "company": "Kompaniya", "location": "Manzil"}
+            raise ValueError(f"{names[info.field_name]} kiritilishi shart")
+        return v
+
+    @field_validator("requirements")
+    @classmethod
+    def _some_requirement(cls, v: List[str]) -> List[str]:
+        if not any(r.strip() for r in v):
+            raise ValueError("Kamida bitta talab kiriting")
+        return v
+
+    @field_validator("salary")
+    @classmethod
+    def _positive_salary(cls, v: int) -> int:
+        if v <= 0:
+            raise ValueError("Maosh musbat son bo'lishi kerak")
+        if v > 1_000_000_000:
+            raise ValueError("Maosh 1 milliard so'mdan oshmasligi kerak")
+        return v
+
+
+class ApplicationDto(BaseModel):
+    """One row of the employer's applications list."""
+    id: str
+    vacancy_title: str
+    candidate_name: str
+    major: str
+    candidate_level: str
+    aggregate_score: int
+    resume_filename: str
+    status: str
+    applied_at: str
 
 
 # --------------------- Interviewer web portal (no Android DTO) ----------------

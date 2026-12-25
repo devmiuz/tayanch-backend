@@ -58,7 +58,9 @@ export DATABASE_URL=postgresql://user:password@host:5432/tayanch
 ```
 
 `DATABASE_URL` is read directly (no `TAYANCH_` prefix), per 12-factor convention.
-Tables: `users`, `interview_requests`, `vacancies`, `majors`, `login_events`, `resumes`, `password_resets`.
+Tables: `users`, `interview_requests`, `vacancies`, `vacancy_logos`, `applications`, `quiz_attempts`, `majors`,
+`login_events`, `resumes`, `password_resets`. Deleting a vacancy deletes its logo and applications
+(`ON DELETE CASCADE`).
 Personal data in `users` (phone, expected salary) is encrypted twice — AES-256-GCM
 in FastAPI, then pgcrypto `pgp_sym_encrypt` in PostgreSQL — and phones are looked
 up through an HMAC blind index. A database created by an older build is migrated
@@ -131,12 +133,16 @@ Candidate app contract — identical paths to `ApiRoutes.kt`:
 | POST | `/onboarding` | save profile (major dedup + sanitize) |
 | GET | `/users/me` · `/leaderboard?scope=` | profile / rankings (server-authority) |
 | GET | `/roadmap` · `/content/{id}` | learning roadmap + content |
-| GET | `/quiz/grade?qid&opts&input&ms` | **Zero-Trust grading** |
+| POST | `/quiz/start?qid` | Returns the question and starts its timer on the server clock |
+| GET | `/quiz/grade?qid&opts&input` | **Zero-Trust grading**, XP for the first attempt only |
 | POST | `/quiz/report` | flagged-question screenshot (image sanitizer) |
 | GET | `/career/hub` | arena/mock/assignment status |
 | POST | `/career/assignment/submit` · `/career/mock-interview/request` | capstone / interview gate |
-| POST | `/arena/find` · GET `/arena/deck` · WS `/arena/ws` | 1v1 battle |
-| GET | `/vacancies` · `/vacancies/{id}` · POST `/vacancies/apply` | job board |
+| POST | `/arena/find` · WS `/arena/ws` | 1v1 battle: entry check, then the server-run match |
+| GET | `/vacancies?q&category` · `/vacancies/{id}` · `/vacancies/{id}/logo` | job board, server-side search |
+| POST | `/vacancies/apply` | apply; a copy of the encrypted resume is attached (409 without a resume) |
+| GET · POST | `/interviewer/applications` · `/{id}/accept` · `/{id}/reject` · `/{id}/resume` | applications to the employer's own vacancies |
+| PUT | `/interviewer/vacancies/{id}/logo` | company logo (re-encoded, max 256 px) |
 | POST · GET · DELETE | `/users/me/resume` (+ GET `/users/me/resume/info`) | PDF resume, stored AES-256-GCM encrypted |
 | GET | `/users/me/logins` | own last 10 sign-ins (IP, channel, time) |
 
@@ -146,6 +152,7 @@ Interviewer portal (web only):
 |--------|------|---------|
 | POST | `/interviewer/login` | phone+password (INTERVIEWER role) |
 | GET | `/interviewer/requests` | live pending/accepted queue |
+| GET | `/career/mock-interview/session` | candidate: request status; Agora token once accepted |
 | POST | `/interviewer/requests/{id}/accept` · `/reject` | open room (issues Agora token) / reject |
 | GET | `/interviewer/sessions/{id}` | candidate context + fresh Agora token |
 | POST | `/interviewer/sessions/{id}/score` | submit score+notes (assigned-only) |
@@ -164,7 +171,7 @@ Interviewer portal (web only):
 | 14 | Argon2id password hashing | `security/passwords.py` |
 | 15 | Single-session concurrency lock | `security/jwt_handler.py`, `security/deps.py` |
 | 16 | Dual-token + refresh rotation/reuse-detection | `security/jwt_handler.py`, `routers/auth.py` |
-| 17 | WebSocket masterclass (auth/origin/room/HMAC/replay) | `routers/arena.py`, `security/ws_security.py` |
+| 17 | WebSocket masterclass (auth/origin/room/HMAC/replay) | `routers/arena.py`, `services/battle.py`, `security/ws_security.py` |
 | 18 | Token-bucket rate limiting / anti-DDoS | `security/rate_limit.py` |
 | 21 | Password entropy gate | `security/passwords.py` |
 | 22 | Two-layer PII encryption (AES-256-GCM + pgcrypto), blind index, encrypted resumes | `security/field_crypto.py`, `db/pg.py`, `routers/resume.py` |

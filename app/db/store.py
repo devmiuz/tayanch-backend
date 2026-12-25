@@ -54,7 +54,6 @@ class User:
     current_xp: int = 0                # learning score (server authority, Pillar 9)
     interview_score: int = 0          # peer-interview feedback score
     completed_content: set = field(default_factory=set)
-    applied_vacancies: set = field(default_factory=set)
     active_sid: Optional[str] = None   # single live session (Pillar 15)
     refresh_jti: Optional[str] = None  # current valid refresh token id (rotation)
 
@@ -77,6 +76,20 @@ class InterviewRequest:
     requested_at: str = field(default_factory=_now_iso)
     interview_score: Optional[int] = None
     notes: str = ""
+
+
+@dataclass
+class Application:
+    """A job application. The resume is a snapshot taken when applying (`blob` is
+    AES-256-GCM ciphertext bound to the candidate id), so the employer sees exactly
+    what was sent even if the candidate later replaces the original."""
+    id: str
+    vacancy_id: str
+    candidate_id: str
+    resume_filename: str
+    resume_blob: bytes = b""           # left empty in listings
+    status: str = "PENDING"            # PENDING | ACCEPTED | REJECTED
+    applied_at: datetime = field(default_factory=lambda: datetime.now(timezone.utc))
 
 
 @dataclass
@@ -138,6 +151,18 @@ class Storage(ABC):
         self.add_user(user)
         return user
 
+    # quiz attempts (one timed, scored attempt per user and question)
+    @abstractmethod
+    def start_question(self, user_id: str, question_id: str, now: datetime) -> None:
+        """Stamp when the question was opened. An unanswered question keeps its first
+        stamp, so reopening it buys no time."""
+    @abstractmethod
+    def question_started_at(self, user_id: str, question_id: str) -> Optional[datetime]: ...
+    @abstractmethod
+    def record_attempt(self, user_id: str, question_id: str, xp: int) -> Optional[int]:
+        """Atomically close a started question and add its XP. Returns the new XP
+        total, or None when it was already answered (nothing changes)."""
+
     # majors (seed list + dynamically registered custom ones)
     @abstractmethod
     def add_major(self, name: str) -> dict: ...
@@ -162,6 +187,10 @@ class Storage(ABC):
         self.add_request(req)
         return req
 
+    def latest_request_for(self, candidate_id: str) -> Optional[InterviewRequest]:
+        mine = [r for r in self.list_requests() if r.candidate_id == candidate_id]
+        return max(mine, key=lambda r: r.requested_at, default=None)
+
     def pending_count_for(self, candidate_id: str) -> int:
         return sum(1 for r in self.list_requests()
                    if r.candidate_id == candidate_id and r.status == "PENDING")
@@ -174,7 +203,24 @@ class Storage(ABC):
     @abstractmethod
     def upsert_vacancy(self, vacancy_id: str, data: dict) -> None: ...
     @abstractmethod
-    def delete_vacancy(self, vacancy_id: str) -> bool: ...
+    def delete_vacancy(self, vacancy_id: str) -> bool:
+        """Also removes the vacancy's logo and applications (ON DELETE CASCADE)."""
+    @abstractmethod
+    def put_logo(self, vacancy_id: str, png: bytes) -> None: ...
+    @abstractmethod
+    def get_logo(self, vacancy_id: str) -> Optional[bytes]: ...
+
+    # job applications (one per vacancy and candidate)
+    @abstractmethod
+    def add_application(self, app: Application) -> bool:
+        """False when this candidate has already applied (or the vacancy is gone)."""
+    @abstractmethod
+    def get_application(self, application_id: str) -> Optional[Application]: ...
+    @abstractmethod
+    def list_applications(self, candidate_id: Optional[str] = None) -> List[Application]:
+        """Newest first, without the resume bytes."""
+    @abstractmethod
+    def set_application_status(self, application_id: str, status: str) -> None: ...
 
     # login audit log
     @abstractmethod
@@ -249,10 +295,14 @@ class InMemoryStorage(Storage):
         self._phone_index: dict[str, str] = {}
         self._requests: dict[str, InterviewRequest] = {}
         self._vacancies: dict[str, dict] = {}
+        self._logos: dict[str, bytes] = {}
+        self._applications: dict[str, Application] = {}
         self._majors: List[dict] = []
         self._logins: List[LoginEvent] = []
         self._resumes: dict[str, Resume] = {}
         self._resets: dict[str, PasswordReset] = {}
+        self._started: dict[tuple[str, str], datetime] = {}
+        self._answered: set[tuple[str, str]] = set()
         seed_initial(self)
 
     def by_phone(self, phone):
@@ -270,6 +320,24 @@ class InMemoryStorage(Storage):
     def save_user(self, user):  # live object already in the map; keep idempotent
         self._users[user.id] = user
         self._phone_index[user.phone] = user.id
+
+    def start_question(self, user_id, question_id, now):
+        key = (user_id, question_id)
+        with self._lock:
+            if key in self._answered or key not in self._started:
+                self._started[key] = now
+
+    def question_started_at(self, user_id, question_id):
+        return self._started.get((user_id, question_id))
+
+    def record_attempt(self, user_id, question_id, xp):
+        with self._lock:
+            if (user_id, question_id) in self._answered:
+                return None
+            self._answered.add((user_id, question_id))
+            user = self._users[user_id]
+            user.current_xp += xp
+            return user.current_xp
 
     def add_major(self, name):
         m = {"id": f"m-{uuid.uuid4().hex[:6]}", "name": name}
@@ -302,7 +370,35 @@ class InMemoryStorage(Storage):
         self._vacancies[vacancy_id] = data
 
     def delete_vacancy(self, vacancy_id):
-        return self._vacancies.pop(vacancy_id, None) is not None
+        with self._lock:
+            self._logos.pop(vacancy_id, None)
+            self._applications = {k: a for k, a in self._applications.items() if a.vacancy_id != vacancy_id}
+            return self._vacancies.pop(vacancy_id, None) is not None
+
+    def put_logo(self, vacancy_id, png):
+        self._logos[vacancy_id] = png
+
+    def get_logo(self, vacancy_id):
+        return self._logos.get(vacancy_id)
+
+    def add_application(self, app):
+        with self._lock:
+            if app.vacancy_id not in self._vacancies or any(
+                    a.vacancy_id == app.vacancy_id and a.candidate_id == app.candidate_id
+                    for a in self._applications.values()):
+                return False
+            self._applications[app.id] = app
+            return True
+
+    def get_application(self, application_id):
+        return self._applications.get(application_id)
+
+    def list_applications(self, candidate_id=None):
+        rows = [a for a in self._applications.values() if candidate_id in (None, a.candidate_id)]
+        return sorted(rows, key=lambda a: a.applied_at, reverse=True)
+
+    def set_application_status(self, application_id, status):
+        self._applications[application_id].status = status
 
     def add_login_event(self, event):
         with self._lock:

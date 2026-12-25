@@ -19,11 +19,12 @@ from __future__ import annotations
 
 import json
 import uuid
+from datetime import datetime, timezone
 from typing import List, Optional
 
 import sqlalchemy as sa
 
-from app.db.store import InterviewRequest, LoginEvent, PasswordReset, Resume, Storage, User, seed_initial
+from app.db.store import Application, InterviewRequest, LoginEvent, PasswordReset, Resume, Storage, User, seed_initial
 from app.security import field_crypto as fc
 
 _metadata = sa.MetaData()
@@ -48,7 +49,6 @@ users_t = sa.Table(
     sa.Column("current_xp", sa.Integer, default=0),
     sa.Column("interview_score", sa.Integer, default=0),
     sa.Column("completed_content", sa.JSON, default=list),
-    sa.Column("applied_vacancies", sa.JSON, default=list),
     sa.Column("active_sid", sa.String, nullable=True),
     sa.Column("refresh_jti", sa.String, nullable=True),
 )
@@ -70,6 +70,24 @@ vacancies_t = sa.Table(
     sa.Column("seq", sa.Integer, primary_key=True, autoincrement=True),  # stable ordering
     sa.Column("id", sa.String, unique=True, nullable=False),
     sa.Column("data", sa.JSON, nullable=False),
+)
+
+vacancy_logos_t = sa.Table(
+    "vacancy_logos", _metadata,
+    sa.Column("vacancy_id", sa.String, sa.ForeignKey("vacancies.id", ondelete="CASCADE"), primary_key=True),
+    sa.Column("png", sa.LargeBinary, nullable=False),        # re-encoded by security/images
+)
+
+applications_t = sa.Table(
+    "applications", _metadata,
+    sa.Column("id", sa.String, primary_key=True),
+    sa.Column("vacancy_id", sa.String, sa.ForeignKey("vacancies.id", ondelete="CASCADE"), nullable=False),
+    sa.Column("candidate_id", sa.String, sa.ForeignKey("users.id", ondelete="CASCADE"), nullable=False, index=True),
+    sa.Column("status", sa.String(10), nullable=False, default="PENDING"),
+    sa.Column("resume_filename", sa.String(120), nullable=False),
+    sa.Column("resume_blob", sa.LargeBinary, nullable=False),        # AES-256-GCM ciphertext
+    sa.Column("applied_at", sa.DateTime(timezone=True), nullable=False),
+    sa.UniqueConstraint("vacancy_id", "candidate_id"),
 )
 
 majors_t = sa.Table(
@@ -101,6 +119,17 @@ password_resets_t = sa.Table(
     sa.Column("attempts", sa.Integer, nullable=False, default=0),
 )
 
+# One row per user and question. `answered_at` is set exactly once, which is what
+# guarantees "one scored attempt": a repeated or parallel submission updates no row.
+quiz_attempts_t = sa.Table(
+    "quiz_attempts", _metadata,
+    sa.Column("user_id", sa.String, sa.ForeignKey("users.id", ondelete="CASCADE"), primary_key=True),
+    sa.Column("question_id", sa.String(60), primary_key=True),
+    sa.Column("started_at", sa.DateTime(timezone=True), nullable=False),   # server clock
+    sa.Column("answered_at", sa.DateTime(timezone=True), nullable=True),
+    sa.Column("xp", sa.Integer, nullable=False, default=0),
+)
+
 resumes_t = sa.Table(
     "resumes", _metadata,
     sa.Column("user_id", sa.String, sa.ForeignKey("users.id", ondelete="CASCADE"), primary_key=True),
@@ -129,7 +158,7 @@ def _user_values(u: User, enc, exclude_id: bool = False) -> dict:
         password_hash=u.password_hash, role=u.role, age=u.age, onboarded=u.onboarded,
         major=u.major, interest_ids=list(u.interest_ids),
         current_xp=u.current_xp, interview_score=u.interview_score,
-        completed_content=sorted(u.completed_content), applied_vacancies=sorted(u.applied_vacancies),
+        completed_content=sorted(u.completed_content),
         active_sid=u.active_sid, refresh_jti=u.refresh_jti,
     )
     for attr, col, aad in _PII:
@@ -149,7 +178,6 @@ def _row_to_user(r) -> User:
         interest_ids=list(r["interest_ids"] or []), expected_salary=int(salary or 0),
         current_xp=r["current_xp"] or 0, interview_score=r["interview_score"] or 0,
         completed_content=set(r["completed_content"] or []),
-        applied_vacancies=set(r["applied_vacancies"] or []),
         active_sid=r["active_sid"], refresh_jti=r["refresh_jti"],
     )
 
@@ -178,6 +206,8 @@ class PostgresStorage(Storage):
         connect_args = {"check_same_thread": False} if url.startswith("sqlite") else {}
         self.engine = sa.create_engine(_normalize(url), pool_pre_ping=True, connect_args=connect_args)
         self.pg = self.engine.dialect.name == "postgresql"
+        if self.engine.dialect.name == "sqlite":     # off by default there; needed for ON DELETE CASCADE
+            sa.event.listen(self.engine, "connect", lambda conn, _: conn.execute("PRAGMA foreign_keys=ON"))
         if self.pg:
             with self.engine.begin() as c:
                 c.execute(sa.text("CREATE EXTENSION IF NOT EXISTS pgcrypto"))
@@ -241,7 +271,7 @@ class PostgresStorage(Storage):
             c.execute(sa.text("DROP TABLE users"))
         users_t.create(self.engine)
         for r in rows:
-            for k in ("interest_ids", "completed_content", "applied_vacancies"):
+            for k in ("interest_ids", "completed_content"):
                 if isinstance(r.get(k), str):
                     r[k] = json.loads(r[k])
             self.add_user(User(
@@ -250,7 +280,6 @@ class PostgresStorage(Storage):
                 interest_ids=list(r["interest_ids"] or []), expected_salary=r["expected_salary"] or 0,
                 current_xp=r["current_xp"] or 0, interview_score=r["interview_score"] or 0,
                 completed_content=set(r["completed_content"] or []),
-                applied_vacancies=set(r["applied_vacancies"] or []),
                 active_sid=r["active_sid"], refresh_jti=r["refresh_jti"],
             ))
 
@@ -273,6 +302,38 @@ class PostgresStorage(Storage):
         with self.engine.begin() as c:
             c.execute(sa.update(users_t).where(users_t.c.id == user.id)
                       .values(**_user_values(user, self._enc, exclude_id=True)))
+
+    # quiz attempts
+    @staticmethod
+    def _attempt(user_id, question_id):
+        return sa.and_(quiz_attempts_t.c.user_id == user_id, quiz_attempts_t.c.question_id == question_id)
+
+    def start_question(self, user_id, question_id, now):
+        try:
+            with self.engine.begin() as c:
+                c.execute(sa.insert(quiz_attempts_t).values(user_id=user_id, question_id=question_id, started_at=now))
+        except sa.exc.IntegrityError:           # opened before
+            with self.engine.begin() as c:
+                c.execute(sa.update(quiz_attempts_t)
+                          .where(self._attempt(user_id, question_id), quiz_attempts_t.c.answered_at.is_not(None))
+                          .values(started_at=now))
+
+    def question_started_at(self, user_id, question_id):
+        with self.engine.connect() as c:
+            at = c.execute(sa.select(quiz_attempts_t.c.started_at)
+                           .where(self._attempt(user_id, question_id))).scalar_one_or_none()
+        return at.replace(tzinfo=timezone.utc) if at is not None and at.tzinfo is None else at   # SQLite drops the zone
+
+    def record_attempt(self, user_id, question_id, xp):
+        with self.engine.begin() as c:          # attempt + XP commit together or not at all
+            closed = c.execute(sa.update(quiz_attempts_t)
+                               .where(self._attempt(user_id, question_id), quiz_attempts_t.c.answered_at.is_(None))
+                               .values(answered_at=datetime.now(timezone.utc), xp=xp))
+            if closed.rowcount == 0:
+                return None
+            c.execute(sa.update(users_t).where(users_t.c.id == user_id)
+                      .values(current_xp=sa.func.coalesce(users_t.c.current_xp, 0) + xp))
+            return c.execute(sa.select(users_t.c.current_xp).where(users_t.c.id == user_id)).scalar_one()
 
     # majors
     def add_major(self, name):
@@ -335,6 +396,42 @@ class PostgresStorage(Storage):
         with self.engine.begin() as c:
             deleted = c.execute(sa.delete(vacancies_t).where(vacancies_t.c.id == vacancy_id))
         return deleted.rowcount > 0
+
+    def put_logo(self, vacancy_id, png):
+        with self.engine.begin() as c:
+            updated = c.execute(sa.update(vacancy_logos_t).where(vacancy_logos_t.c.vacancy_id == vacancy_id).values(png=png))
+            if updated.rowcount == 0:
+                c.execute(sa.insert(vacancy_logos_t).values(vacancy_id=vacancy_id, png=png))
+
+    def get_logo(self, vacancy_id):
+        with self.engine.connect() as c:
+            return c.execute(sa.select(vacancy_logos_t.c.png).where(vacancy_logos_t.c.vacancy_id == vacancy_id)).scalar()
+
+    # job applications
+    def add_application(self, a):
+        try:
+            with self.engine.begin() as c:
+                c.execute(sa.insert(applications_t).values(**vars(a)))
+            return True
+        except sa.exc.IntegrityError:           # UNIQUE(vacancy, candidate), or the vacancy was just deleted
+            return False
+
+    def get_application(self, application_id):
+        with self.engine.connect() as c:
+            row = c.execute(sa.select(applications_t).where(applications_t.c.id == application_id)).mappings().first()
+        return Application(**dict(row)) if row else None
+
+    def list_applications(self, candidate_id=None):
+        query = sa.select(*(col for col in applications_t.c if col.name != "resume_blob"))
+        if candidate_id is not None:
+            query = query.where(applications_t.c.candidate_id == candidate_id)
+        with self.engine.connect() as c:
+            rows = c.execute(query.order_by(applications_t.c.applied_at.desc())).mappings().all()
+        return [Application(**dict(r)) for r in rows]
+
+    def set_application_status(self, application_id, status):
+        with self.engine.begin() as c:
+            c.execute(sa.update(applications_t).where(applications_t.c.id == application_id).values(status=status))
 
     # login audit log
     def add_login_event(self, e):

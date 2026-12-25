@@ -2,13 +2,18 @@
 (seed.ANSWER_KEY); no client DTO ever carries `is_correct`. The client submits
 its choice and the server returns the verdict + the authoritative new XP total
 (Pillar 9). Flipping a flag in a decompiled APK cannot fabricate a pass.
+Only the first attempt at a question can earn XP: the response reveals the right
+answer, so a resubmission proves nothing and is graded for review only.
 
-Pillar 4 — Anti time-tampering: the client measures elapsed time with
-SystemClock.elapsedRealtime() (immune to wall-clock changes) and the server
-independently rejects submissions that exceed the question's allotted window.
+Pillar 4 — Anti time-tampering: the server stamps the moment a question is opened
+(/quiz/start) and measures the answer time with its own clock. The question text
+is handed out only by that call, so nobody can read it off the clock. No duration sent
+by the client is ever used, and reopening an unanswered question keeps the
+original stamp. The app's own countdown is only for display.
 """
 from __future__ import annotations
 
+from datetime import datetime, timezone
 from typing import Optional
 
 from app.db import seed
@@ -18,22 +23,48 @@ from app.db.store import User, store
 _GRACE_MS = 4000
 
 
-def _duration_ms_for(qid: str) -> int:
+# Arena questions are graded only inside a battle (services/battle.py). Grading them
+# here would hand the right option to a player in the middle of a round.
+_ARENA_ONLY = {q["id"] for q in seed.CONTENT["battle-deck"]["questions"]}
+
+
+def _now() -> datetime:
+    return datetime.now(timezone.utc)
+
+
+def _question(qid: str) -> Optional[dict]:
     for content in seed.CONTENT.values():
         for q in content.get("questions", []):
             if q["id"] == qid:
-                return q.get("duration_sec", 30) * 1000 + _GRACE_MS
-    return 60_000
+                return q
+    return None
 
 
-def grade(user: User, qid: str, opts: Optional[str], input_answer: Optional[str], elapsed_ms: int) -> dict:
+def _duration_ms_for(qid: str) -> int:
+    return _question(qid).get("duration_sec", 30) * 1000 + _GRACE_MS
+
+
+def start(user: User, qid: str) -> Optional[dict]:
+    """Start the clock and reveal the question; None when it does not exist."""
+    question = _question(qid)
+    if question is None or qid in _ARENA_ONLY:
+        return None
+    store.start_question(user.id, qid, _now())
+    return question
+
+
+def grade(user: User, qid: str, opts: Optional[str], input_answer: Optional[str]) -> dict:
     spec = seed.ANSWER_KEY.get(qid)
     if spec is None:
         return {"error": "Unknown question"}
     correct_ids, correct_inputs, explanation, xp = spec
 
+    started_at = store.question_started_at(user.id, qid)
+    if started_at is None:
+        return {"error": "Savol boshlanmagan"}
+
     # Server-side time check — too slow means the answer does not count.
-    timed_out = elapsed_ms > _duration_ms_for(qid)
+    timed_out = (_now() - started_at).total_seconds() * 1000 > _duration_ms_for(qid)
 
     chosen = {c for c in (opts or "").split(",") if c}
     typed = (input_answer or "").strip().lower()
@@ -43,15 +74,23 @@ def grade(user: User, qid: str, opts: Optional[str], input_answer: Optional[str]
         is_correct = chosen == correct_ids
     awarded = xp if (is_correct and not timed_out) else 0
 
-    if awarded:
-        user.current_xp += awarded
-        store.save_user(user)
+    new_total = store.record_attempt(user.id, qid, awarded)
+    repeated = new_total is None
+    if repeated:
+        awarded = 0
+    else:
+        user.current_xp = new_total
+
+    if timed_out:
+        explanation += " (Vaqt tugadi — ball berilmadi.)"
+    elif repeated:
+        explanation += " (Bu savolga avval javob berilgan — ball faqat birinchi urinishda beriladi.)"
 
     return {
         "question_id": qid,
         "is_correct": is_correct and not timed_out,
         "correct_option_ids": list(correct_ids),
-        "explanation": explanation if not timed_out else explanation + " (Vaqt tugadi — ball berilmadi.)",
+        "explanation": explanation,
         "xp_earned": awarded,
         "new_total_xp": user.current_xp,
     }

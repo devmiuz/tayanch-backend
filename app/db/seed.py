@@ -196,26 +196,26 @@ VACANCY_CATEGORIES = ["Barchasi", "Mobil ishlab chiqish", "Kiberxavfsizlik", "Ba
 def _vac(id, title, company, salary, location, type_, category, level, tags, desc, reqs):
     return {"id": id, "title": title, "company": company, "salary": salary, "location": location,
             "type": type_, "category": category, "level": level, "tags": tags, "posted_at": "2 kun oldin",
-            "is_applied": False, "description": desc, "requirements": reqs}
+            "owner_id": "int-0001", "description": desc, "requirements": reqs}
 
 
 VACANCIES = {
-    "v1": _vac("v1", "Junior Android dasturchi", "EPAM Systems", "8 000 000 UZS", "Toshkent", "Toʻliq stavka", "Mobil ishlab chiqish", "Junior",
+    "v1": _vac("v1", "Junior Android dasturchi", "EPAM Systems", 8_000_000, "Toshkent", "Toʻliq stavka", "Mobil ishlab chiqish", "Junior",
                ["Kotlin", "Jetpack Compose"], "Kotlin va Jetpack Compose asosida mobil ilovalar ishlab chiqish. Jamoaviy ishlash va Git bilan tanishlik talab etiladi.",
                ["Kotlin asoslari", "Jetpack Compose", "REST API", "Git"]),
-    "v2": _vac("v2", "SOC tahlilchisi", "UZINFOCOM", "12 000 000 UZS", "Toshkent", "Toʻliq stavka", "Kiberxavfsizlik", "Middle",
+    "v2": _vac("v2", "SOC tahlilchisi", "UZINFOCOM", 12_000_000, "Toshkent", "Toʻliq stavka", "Kiberxavfsizlik", "Middle",
                ["SIEM", "OWASP"], "Xavfsizlik hodisalarini monitoring qilish va insidentlarga javob berish. SIEM tizimlari bilan ishlash tajribasi.",
                ["SIEM (Splunk/ELK)", "OWASP Top 10", "Tarmoq protokollari", "Ingliz tili B2"]),
-    "v3": _vac("v3", "Backend dasturchi (FastAPI)", "PayMe", "15 000 000 UZS", "Masofaviy", "Masofaviy", "Backend", "Middle",
+    "v3": _vac("v3", "Backend dasturchi (FastAPI)", "PayMe", 15_000_000, "Masofaviy", "Masofaviy", "Backend", "Middle",
                ["Python", "FastAPI", "PostgreSQL"], "Yuqori yuklamali toʻlov tizimlari uchun API ishlab chiqish. Asinxron Python va PostgreSQL optimallashtirish.",
                ["Python 3.11+", "FastAPI", "PostgreSQL", "Docker"]),
-    "v4": _vac("v4", "Frontend dasturchi (React)", "Click", "10 000 000 UZS", "Toshkent", "Gibrid", "Frontend", "Junior",
+    "v4": _vac("v4", "Frontend dasturchi (React)", "Click", 10_000_000, "Toshkent", "Gibrid", "Frontend", "Junior",
                ["React", "TypeScript"], "Foydalanuvchi interfeyslarini React va TypeScript yordamida ishlab chiqish.",
                ["React", "TypeScript", "Tailwind CSS", "REST API"]),
-    "v5": _vac("v5", "UI/UX dizayner", "Uzum", "9 000 000 UZS", "Toshkent", "Gibrid", "Dizayn", "Junior",
+    "v5": _vac("v5", "UI/UX dizayner", "Uzum", 9_000_000, "Toshkent", "Gibrid", "Dizayn", "Junior",
                ["Figma", "Material 3"], "Mahsulot uchun zamonaviy, foydalanuvchiga qulay interfeyslar dizayni.",
                ["Figma", "Material Design 3", "Prototiplash", "Portfolio"]),
-    "v6": _vac("v6", "DevOps muhandisi", "Beeline", "18 000 000 UZS", "Masofaviy", "Masofaviy", "DevOps", "Senior",
+    "v6": _vac("v6", "DevOps muhandisi", "Beeline", 18_000_000, "Masofaviy", "Masofaviy", "DevOps", "Senior",
                ["Docker", "Kubernetes", "CI/CD"], "Bulutli infratuzilmani avtomatlashtirish, CI/CD quvurlarini qurish va kuzatuv.",
                ["Docker", "Kubernetes", "GitHub Actions", "AWS/GCP"]),
 }

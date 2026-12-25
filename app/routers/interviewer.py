@@ -24,8 +24,6 @@ from app.services import agora
 
 router = APIRouter(prefix="/api/v1/interviewer", tags=["interviewer"])
 
-_INTERVIEWER_UID = 1001  # Agora uid for the interviewer leg of the call
-
 
 def _req_to_dto(req) -> InterviewRequestDto:
     c = store.by_id(req.candidate_id)
@@ -75,14 +73,16 @@ def accept(request_id: str, user: User = Depends(require_interviewer)) -> Accept
         raise HTTPException(status.HTTP_404_NOT_FOUND, "So'rov topilmadi")
     if req.status not in ("PENDING", "ACCEPTED"):
         raise HTTPException(status.HTTP_409_CONFLICT, "So'rov allaqachon yopilgan")
+    if req.status == "ACCEPTED" and req.interviewer_id != user.id:
+        raise HTTPException(status.HTTP_409_CONFLICT, "So'rovni boshqa tekshiruvchi qabul qilgan")
     req.status = "ACCEPTED"
     req.interviewer_id = user.id
     req.channel = f"tayanch-{request_id}"
     store.save_request(req)
-    token = agora.issue_rtc_token(req.channel, _INTERVIEWER_UID)
+    token = agora.issue_rtc_token(req.channel, agora.INTERVIEWER_UID)
     return AcceptResponse(
         session_id=req.request_id, channel=req.channel,
-        agora_token=token["token"], agora_app_id=token["app_id"], uid=_INTERVIEWER_UID,
+        agora_token=token["token"], agora_app_id=token["app_id"], uid=agora.INTERVIEWER_UID,
         candidate=_req_to_dto(req),
     )
 
@@ -105,10 +105,10 @@ def session(request_id: str, user: User = Depends(require_interviewer)) -> Accep
     if req.interviewer_id not in (None, user.id):
         raise HTTPException(status.HTTP_403_FORBIDDEN, "Bu sessiya boshqa tekshiruvchiga biriktirilgan")
     channel = req.channel or f"tayanch-{request_id}"
-    token = agora.issue_rtc_token(channel, _INTERVIEWER_UID)  # ephemeral, re-issued
+    token = agora.issue_rtc_token(channel, agora.INTERVIEWER_UID)  # ephemeral, re-issued
     return AcceptResponse(
         session_id=req.request_id, channel=channel,
-        agora_token=token["token"], agora_app_id=token["app_id"], uid=_INTERVIEWER_UID,
+        agora_token=token["token"], agora_app_id=token["app_id"], uid=agora.INTERVIEWER_UID,
         candidate=_req_to_dto(req),
     )
 

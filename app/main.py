@@ -61,6 +61,7 @@ app.add_middleware(
 for r in (auth, onboarding, profile, roadmap, quiz, career, arena, vacancies,
           interviewer, admin_vacancies, resume):
     app.include_router(r.router)
+app.include_router(admin_vacancies.applications)
 
 
 @app.get("/", tags=["meta"])

@@ -35,7 +35,8 @@ def _detect(data: bytes) -> str:
     raise ValueError("Fayl haqiqiy rasm emas (magic number mos kelmadi)")
 
 
-def sanitize_image(data: bytes) -> bytes:
+def sanitize_image(data: bytes, max_side: int = 0) -> bytes:
+    """`max_side` > 0 also shrinks the picture to fit that many pixels."""
     if len(data) > _MAX_BYTES:
         raise ValueError("Rasm hajmi juda katta")
     _detect(data)  # layer 1
@@ -47,8 +48,11 @@ def sanitize_image(data: bytes) -> bytes:
         raise ValueError(f"Rasmni dekodlab bo'lmadi: {exc}") from exc
 
     # layer 3 — copy pixels into a fresh canvas; nothing else survives.
+    if max_side:
+        src = src.convert("RGBA")
+        src.thumbnail((max_side, max_side))
     clean = Image.new("RGB", src.size, (255, 255, 255))
-    clean.paste(src.convert("RGB"))
+    clean.paste(src.convert("RGB"), mask=src.getchannel("A") if src.mode == "RGBA" else None)
     out = io.BytesIO()
     clean.save(out, format="PNG")  # re-encode, no metadata carried over
     return out.getvalue()

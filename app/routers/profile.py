@@ -51,7 +51,7 @@ def me(user: User = Depends(require_candidate)) -> UserProfileDto:
         velocity=CareerVelocityDto(
             target_salary=target_salary,
             weekly_xp=weekly_xp,
-            projection_text=f"Haftasiga {weekly_xp} XP sur'atida Middle suhbat bosqichiga ~2.5 oyda yetasiz.",
+            projection_text=f"Haftasiga {weekly_xp} XP sur'atida Middle intervyu bosqichiga ~2.5 oyda yetasiz.",
         ),
         focus=FocusStatsDto(average_focus_time="4m 12s", distraction_rate="Past (0.8 / maqola)"),
         badges=[BadgeDto(**b) for b in seed.DEMO_BADGES],

@@ -2,12 +2,12 @@
 masterclass" the requirements demand (>4 principles):
 
   1. Handshake authentication — no anonymous sockets; a valid access JWT must be
-     presented in the query string of the Upgrade request (validated in the
-     router before accept()).
+     presented in the Authorization header of the Upgrade request (validated in
+     the router before accept()).
   2. Origin verification      — reject Upgrade requests from foreign origins.
   3. Room access control      — a socket may only join a battle it belongs to.
   4. Per-message HMAC          — every frame is signed; forged score frames fail.
-  5. Replay protection         — monotonic seq + nonce; stale/duplicate frames
+  5. Replay protection         — monotonic seq per connection; stale/duplicate frames
      are dropped.
 
 This module owns 4 and 5 (the per-frame crypto). 1–3 live at the router edge.
