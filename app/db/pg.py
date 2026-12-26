@@ -453,11 +453,54 @@ class PostgresStorage(Storage):
                       .values(current_xp=sa.func.coalesce(users_t.c.current_xp, 0) + xp))
             return c.execute(sa.select(users_t.c.current_xp).where(users_t.c.id == user_id)).scalar_one()
 
+    def first_answer(self, user_id, question_id):
+        t = quiz_attempts_t.c
+        with self.engine.connect() as c:
+            row = c.execute(sa.select(t.answered_at, t.xp)
+                            .where(self._attempt(user_id, question_id), t.answered_at.is_not(None))).first()
+        if row is None:
+            return None
+        at, xp = row
+        return (at.replace(tzinfo=timezone.utc) if at.tzinfo is None else at), xp or 0   # SQLite drops the zone
+
     def xp_by_question(self, user_id):
         t = quiz_attempts_t.c
         with self.engine.connect() as c:
             return dict(c.execute(sa.select(t.question_id, t.xp)
                                   .where(t.user_id == user_id, t.answered_at.is_not(None))).tuples().all())
+
+    def close_test(self, entry, question_ids, revoke_since):
+        t, u = quiz_attempts_t.c, users_t.c
+        with self.engine.begin() as c:          # all of it or nothing
+            # The row lock makes two reports of one test wait for each other.
+            old = c.execute(sa.select(u.current_xp).where(u.id == entry.subject_id).with_for_update()).scalar_one() or 0
+            if c.execute(sa.select(audit_log_t.c.id).where(audit_log_t.c.id == entry.id)).first():
+                return False
+            now = datetime.now(timezone.utc)
+            mine = sa.and_(t.user_id == entry.subject_id, t.question_id.in_(question_ids))
+            known = set(c.execute(sa.select(t.question_id).where(mine)).scalars())
+            c.execute(sa.update(quiz_attempts_t).where(mine, t.answered_at.is_(None)).values(answered_at=now, xp=0))
+            unopened = [q for q in question_ids if q not in known]
+            if unopened:
+                c.execute(sa.insert(quiz_attempts_t), [
+                    {"user_id": entry.subject_id, "question_id": q, "started_at": now, "answered_at": now, "xp": 0}
+                    for q in unopened])
+            revoked = 0
+            if revoke_since is not None:
+                recent = sa.and_(mine, t.answered_at >= revoke_since)
+                revoked = c.execute(sa.select(sa.func.coalesce(sa.func.sum(t.xp), 0)).where(recent)).scalar_one()
+                c.execute(sa.update(quiz_attempts_t).where(recent).values(xp=0))
+            new = max(0, old - revoked)
+            c.execute(sa.update(users_t).where(u.id == entry.subject_id).values(current_xp=new))
+            entry.old, entry.new = f"{old} XP", f"{new} XP"
+            c.execute(sa.insert(audit_log_t).values(**vars(entry)))
+            return True
+
+    def count_audit(self, subject_id, action, since):
+        t = audit_log_t.c
+        with self.engine.connect() as c:
+            return c.execute(sa.select(sa.func.count()).select_from(audit_log_t)
+                             .where(t.subject_id == subject_id, t.action == action, t.created_at >= since)).scalar_one()
 
     def add_arena_win(self, user_id):
         with self.engine.begin() as c:

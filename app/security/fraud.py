@@ -11,6 +11,7 @@ Wi-Fi or a new phone looks suspicious and is perfectly honest, so a person decid
   SHARED_IP       many registrations from one address in a day
   PASSWORD_SPRAY  one address fails to open several different accounts
   FAST_ANSWERS    a run of right answers quicker than the question can be read
+  TEST_EXITS      tests broken off again and again by leaving the app, a call...
   DUPLICATE_REPO  a repository, its fork, renamed or copied version handed in by another candidate
 
 A failing rule is logged and never breaks the request that triggered it.
@@ -36,6 +37,7 @@ TITLES = {
     "SHARED_IP": "Bitta IP manzildan ko'p ro'yxatdan o'tish",
     "PASSWORD_SPRAY": "Bitta IP manzildan ko'p hisobga urinish",
     "FAST_ANSWERS": "G'ayritabiiy tez javoblar",
+    "TEST_EXITS": "Sinov qoidasini qayta-qayta buzish",
     "DUPLICATE_REPO": "Takroriy GitHub loyihasi",
 }
 RISK_WINDOW = timedelta(days=30)
@@ -137,6 +139,14 @@ def after_answer(user: User) -> None:
     if len(last) == n and all(xp > 0 and sec < settings.fraud_fast_answer_sec for sec, xp in last):
         average = sum(sec for sec, _ in last) / n
         _flag("FAST_ANSWERS", 50, f"Ketma-ket {n} ta to'g'ri javob, o'rtacha {average:.1f} soniyada.", user.id, user)
+
+
+@_never_breaks
+def after_broken_test(user: User) -> None:
+    times = store.count_audit(user.id, "TEST_BROKEN", now() - RISK_WINDOW)
+    if times >= settings.fraud_exam_exits:
+        _flag("TEST_EXITS", 30, f"30 kunda {times} ta sinov ilovadan chiqish yoki shunga o'xshash sabab bilan "
+                                "to'xtatilgan.", user.id, user)
 
 
 def repo_of(url: str) -> Optional[str]:

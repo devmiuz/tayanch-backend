@@ -23,6 +23,8 @@ ACTIONS = {
     "APPLICATION_STATUS": "Ariza holati",
     "VACANCY_DELETED": "Vakansiya o'chirildi",
     "ACCOUNT_BLOCK": "Hisobni bloklash",
+    "TEST_BROKEN": "Sinov qoidasi buzildi",
+    "TEST_QUIT": "Sinovdan chiqildi",
     "FRAUD_REVIEW": "Shubhali holat bo'yicha qaror",
 }
 

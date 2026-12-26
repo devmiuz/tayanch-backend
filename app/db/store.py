@@ -246,10 +246,22 @@ class Storage(ABC):
     def record_attempt(self, user_id: str, question_id: str, xp: int) -> Optional[int]:
         """Atomically close a started question and add its XP. Returns the new XP
         total, or None when it was already answered (nothing changes)."""
+    @abstractmethod
+    def first_answer(self, user_id: str, question_id: str) -> Optional[Tuple[datetime, int]]:
+        """(when it was answered, XP it earned) of the answer that counted."""
 
     @abstractmethod
     def xp_by_question(self, user_id: str) -> dict:
         """question id -> XP its first answer earned (0: wrong or late)."""
+
+    @abstractmethod
+    def close_test(self, entry: AuditEntry, question_ids: List[str], revoke_since: Optional[datetime]) -> bool:
+        """Atomically ends a test of `entry.subject_id`: open questions are closed with
+        0 XP and what the others earned since `revoke_since` (None: nothing) is taken
+        back; XP from anywhere else stays. `entry` is kept in the change log with both totals. False when that entry exists already."""
+
+    @abstractmethod
+    def count_audit(self, subject_id: str, action: str, since: datetime) -> int: ...
 
     @abstractmethod
     def add_arena_win(self, user_id: str) -> None: ...
@@ -534,8 +546,34 @@ class InMemoryStorage(Storage):
             user.current_xp += xp
             return user.current_xp
 
+    def first_answer(self, user_id, question_id):
+        return self._answered.get((user_id, question_id))
+
     def xp_by_question(self, user_id):
         return {qid: xp for (uid, qid), (_, xp) in list(self._answered.items()) if uid == user_id}
+
+    def close_test(self, entry, question_ids, revoke_since):
+        user = self._users[entry.subject_id]
+        with self._lock:
+            if any(e.id == entry.id for e in self._audit):
+                return False
+            now, revoked = datetime.now(timezone.utc), 0
+            for qid in question_ids:
+                key = (user.id, qid)
+                if key not in self._answered:
+                    self._started.setdefault(key, now)
+                    self._answered[key] = (now, 0)
+                elif revoke_since is not None and self._answered[key][0] >= revoke_since:
+                    at, xp = self._answered[key]
+                    revoked += xp
+                    self._answered[key] = (at, 0)
+            old, user.current_xp = user.current_xp, max(0, user.current_xp - revoked)
+            entry.old, entry.new = f"{old} XP", f"{user.current_xp} XP"
+            self._audit.append(entry)
+            return True
+
+    def count_audit(self, subject_id, action, since):
+        return sum(e.subject_id == subject_id and e.action == action and e.created_at >= since for e in list(self._audit))
 
     def add_arena_win(self, user_id):
         with self._lock:

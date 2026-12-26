@@ -114,7 +114,7 @@ def test_topic_material_and_grading(client, user, claude):
     graded = client.get("/api/v1/quiz/grade", params={"qid": ids[0], "opts": right}).json()
     assert graded["is_correct"] and graded["xp_earned"] == 10 and graded["new_total_xp"] == before + 10
     again = client.get("/api/v1/quiz/grade", params={"qid": ids[0], "opts": right}).json()
-    assert again["xp_earned"] == 0
+    assert again == graded                       # sent twice: the same verdict, the XP added once
 
     client.post("/api/v1/quiz/start", params={"qid": ids[4]})
     assert client.get("/api/v1/quiz/grade", params={"qid": ids[4], "opts": "F"}).json()["is_correct"]

@@ -5,13 +5,17 @@
                GET with query params, matching the Android repository call:
                TayanchRepository.gradeQuestion → client.get(quizGrade){ qid,opts,input }.
 /quiz/report — stores what a candidate says is wrong with a question.
+/quiz/end    — a test ended early: the app was left, a call was taken... (Pillar 9).
 """
 from __future__ import annotations
 
-from fastapi import APIRouter, Depends, HTTPException, status
+from fastapi import APIRouter, Depends, HTTPException, Request, status
 
-from app.db.store import QuestionReport, User, store
-from app.models.schemas import QuestionReportRequest, QuizGradeResponse, QuizQuestionDto, SimpleStatusResponse
+from app.db.store import AuditEntry, QuestionReport, User, store
+from app.models.schemas import (
+    QuestionReportRequest, QuizGradeResponse, QuizQuestionDto, SimpleStatusResponse, TestEndRequest, TestEndResponse,
+)
+from app.security import audit, fraud
 from app.security.deps import require_candidate
 from app.security.sanitizer import sanitize_text
 from app.services import grading
@@ -38,6 +42,33 @@ def grade(
     if "error" in result:
         raise HTTPException(status.HTTP_400_BAD_REQUEST, result["error"])
     return QuizGradeResponse(**result)
+
+
+_REASONS = {"LEFT_APP": "ilovadan chiqildi", "PANEL": "bildirishnomalar paneli ochildi", "CALL": "telefonda gaplashildi",
+            "SPLIT_SCREEN": "ekran bo'lindi", "OVERLAY": "suzuvchi oyna ochildi",
+            "UNPINNED": "ekrandagi qadash bekor qilindi", "QUIT": "o'zi chiqdi"}
+_PLACES = {"QUIZ": "Test", "FLASHCARDS": "Fleshkartalar", "ARENA": "Arena"}
+
+
+@router.post("/end", response_model=TestEndResponse)
+def end(req: TestEndRequest, request: Request, user: User = Depends(require_candidate)) -> TestEndResponse:
+    """Breaking the rules costs the XP of this sitting and nothing earned before it;
+    quitting only closes the remaining questions. Either way they can earn nothing later, so nobody
+    leaves to look an answer up and comes back. Only the app can notice what happens on
+    the phone, so a modified one can keep silent: the server's clock (Pillar 4) and the
+    speed rule (Pillar 30) do not depend on this report."""
+    broken = req.reason != "QUIT"
+    ids = [q for q in dict.fromkeys(req.question_ids) if grading.is_quiz_question(q, user)]
+    entry = AuditEntry(actor_id=user.id, action="TEST_BROKEN" if broken else "TEST_QUIT",
+                       target=f"{_PLACES[req.place]}: {_REASONS[req.reason]}", subject_id=user.id, old="", new="",
+                       ip=audit.client_ip(request), id=req.id)
+    before = user.current_xp
+    # The app opens the questions in this order, so the sitting began with the first one.
+    since = store.question_started_at(user.id, ids[0]) if broken and ids else None
+    if store.close_test(entry, ids, since) and broken:
+        fraud.after_broken_test(user)
+    total = store.by_id(user.id).current_xp
+    return TestEndResponse(xp_lost=max(0, before - total), new_total_xp=total)
 
 
 @router.post("/report", response_model=SimpleStatusResponse)

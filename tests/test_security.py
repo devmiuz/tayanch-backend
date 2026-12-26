@@ -244,7 +244,7 @@ def test_t22_late_answer_earns_nothing_whatever_the_client_claims(client, monkey
     start(client, auth, "q-auth-1")                                           # 25 s + 4 s grace
     later(monkeypatch, 60)
     late = grade(client, auth, "q-auth-1", begin=False, opts="C", ms=1000)    # forged duration
-    assert (late["is_correct"], late["xp_earned"], late["new_total_xp"]) == (False, 0, 0)
+    assert (late["is_correct"], late["xp_earned"], late["new_total_xp"], late["timed_out"]) == (False, 0, 0, True)
 
 
 def test_t23_reopening_a_question_does_not_reset_the_timer(client, monkeypatch):
@@ -259,6 +259,24 @@ def test_t24_answer_within_time_counts(client, monkeypatch):
     start(client, auth, "q-auth-1")
     later(monkeypatch, 20)
     assert grade(client, auth, "q-auth-1", begin=False, opts="C")["xp_earned"] == 12
+
+
+def test_resent_answer_gets_the_first_verdict(client, monkeypatch):
+    """The reply was lost, so the app sends the answer again, perhaps after the time is up."""
+    _, auth = register(client)
+    first = grade(client, auth, "q-auth-1", opts="C")
+    later(monkeypatch, 600)
+    assert grade(client, auth, "q-auth-1", begin=False, opts="C") == first
+    assert grade(client, auth, "q-auth-1", begin=False, opts="A") == first     # the first answer counts
+
+
+def test_resending_does_not_repair_a_wrong_answer(client):
+    _, auth = register(client)
+    wrong = grade(client, auth, "q-auth-1", opts="A")
+    assert (wrong["is_correct"], wrong["xp_earned"]) == (False, 0)
+    assert grade(client, auth, "q-auth-1", begin=False, opts="C") == wrong
+    again = grade(client, auth, "q-auth-1", opts="C")                          # reopened: review only
+    assert (again["is_correct"], again["xp_earned"], again["new_total_xp"]) == (True, 0, 0)
 
 
 def test_t25_question_must_be_started(client):

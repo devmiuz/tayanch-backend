@@ -3,7 +3,9 @@
 its choice and the server returns the verdict + the authoritative new XP total
 (Pillar 9). Flipping a flag in a decompiled APK cannot fabricate a pass.
 Only the first attempt at a question can earn XP: the response reveals the right
-answer, so a resubmission proves nothing and is graded for review only.
+answer, so a resubmission proves nothing and is graded for review only. When the
+app sends the same attempt again because our reply got lost on the way, it gets
+the verdict of the answer that counted, whatever this copy says.
 
 Pillar 4 — Anti time-tampering: the server stamps the moment a question is opened
 (/quiz/start) and measures the answer time with its own clock. The question text
@@ -13,7 +15,7 @@ original stamp. The app's own countdown is only for display.
 """
 from __future__ import annotations
 
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from typing import Optional
 
 from app.db import seed
@@ -44,6 +46,10 @@ def find_question(qid: str, user: Optional[User] = None) -> Optional[dict]:
     return None
 
 
+def is_quiz_question(qid: str, user: User) -> bool:
+    return qid not in _ARENA_ONLY and find_question(qid, user) is not None
+
+
 def _duration_ms_for(question: dict) -> int:
     return question.get("duration_sec", 30) * 1000 + _GRACE_MS
 
@@ -59,9 +65,9 @@ def _answer_key(question: Optional[dict]) -> Optional[tuple]:
 
 def start(user: User, qid: str) -> Optional[dict]:
     """Start the clock and reveal the question; None when it does not exist."""
-    question = find_question(qid, user)
-    if question is None or qid in _ARENA_ONLY:
+    if not is_quiz_question(qid, user):
         return None
+    question = find_question(qid, user)
     store.start_question(user.id, qid, _now())
     return question
 
@@ -78,7 +84,8 @@ def grade(user: User, qid: str, opts: Optional[str], input_answer: Optional[str]
         return {"error": "Savol boshlanmagan"}
 
     # Server-side time check — too slow means the answer does not count.
-    timed_out = (_now() - started_at).total_seconds() * 1000 > _duration_ms_for(question)
+    limit = timedelta(milliseconds=_duration_ms_for(question))
+    timed_out = _now() - started_at > limit
 
     chosen = {c for c in (opts or "").split(",") if c}
     typed = (input_answer or "").strip().lower()
@@ -91,13 +98,19 @@ def grade(user: User, qid: str, opts: Optional[str], input_answer: Optional[str]
     new_total = store.record_attempt(user.id, qid, awarded)
     repeated = new_total is None
     if repeated:
-        awarded = 0
+        answered_at, first_xp = store.first_answer(user.id, qid)
+        if answered_at >= started_at:       # not reopened since: our reply was lost
+            repeated = False
+            awarded, is_correct = first_xp, first_xp > 0
+            timed_out = answered_at - started_at > limit
+        else:
+            awarded = 0
     else:
         user.current_xp = new_total
         fraud.after_answer(user)
 
     if timed_out:
-        explanation += " (Vaqt tugadi — ball berilmadi.)"
+        explanation += " Javobingiz vaqtida yetib kelmadi."
     elif repeated:
         explanation += " (Bu savolga avval javob berilgan — ball faqat birinchi urinishda beriladi.)"
 
@@ -108,4 +121,5 @@ def grade(user: User, qid: str, opts: Optional[str], input_answer: Optional[str]
         "explanation": explanation,
         "xp_earned": awarded,
         "new_total_xp": user.current_xp,
+        "timed_out": timed_out,
     }

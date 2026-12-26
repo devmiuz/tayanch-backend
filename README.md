@@ -100,6 +100,7 @@ DATABASE_URL=sqlite:///./test.db python -m pytest     # SQL store
 |------|--------|
 | `test_security.py` | sign-in, tokens, encryption, resume, SMS codes, quiz timing (T-1 ... T-17 of the thesis, table 3.3) |
 | `test_fraud.py` | fraud rules, alerts, blocking (T-18 ... T-25) |
+| `test_test_end.py` | tests broken off: XP of the sitting only, resending, quitting, repeated breaches |
 | `test_records.py` | profile numbers, badges, ranking, copied projects, sign-out, change log (T-26, T-27) |
 | `test_arena.py` | the battle, forged and replayed frames, lost connections |
 | `test_ai.py` | roadmaps and topic material, limits, fallback |
@@ -152,6 +153,7 @@ Candidate app contract — identical paths to `ApiRoutes.kt`:
 | POST | `/content/{id}/session` | focused seconds and distractions of one visit; shown in the own profile, earns no XP |
 | POST | `/quiz/start?qid` | Returns the question and starts its timer on the server clock |
 | GET | `/quiz/grade?qid&opts&input` | **Zero-Trust grading**, XP for the first attempt only |
+| POST | `/quiz/end` | a test, deck or battle broken off: XP of this sitting cancelled, earlier XP stays; quitting only closes the rest |
 | POST | `/quiz/report` | report a wrong question; the administrator reads it |
 | GET | `/career/hub` | arena/mock/assignment status |
 | POST | `/career/assignment/submit` · `/career/mock-interview/request` | capstone / interview gate |
@@ -202,6 +204,7 @@ app-only; 25–28 are not used. Paths are relative to `app/`.
 | 4 | Anti time-tampering: the question is revealed when the server's clock starts | `services/grading.py`, `routers/quiz.py` |
 | 6 | Malicious-file defense: magic number, images redrawn, PDFs with active content refused | `security/images.py`, `routers/resume.py` |
 | 7 | RSA-OAEP sealed passwords | `security/crypto_transit.py` |
+| 9 | A test ended by leaving the app, a call...: closed atomically, written to the change log, counted once | `routers/quiz.py`, `db/store.py` (`close_test`) |
 | 9 | Server-side state authority: XP, level, weekly XP, badges, ranking | `routers/profile.py`, `services/badges.py`, `db/store.py` |
 | 10 | IDOR-safe identity (from the token) | `security/deps.py` |
 | 11 | HSTS, CSP and other hardening headers; HTTPS by Caddy | `main.py`, `../deploy/Caddyfile` |
@@ -216,7 +219,7 @@ app-only; 25–28 are not used. Paths are relative to `app/`.
 | 22 | Reading time and distractions reported by the app: statistics only, no XP | `routers/roadmap.py` |
 | 23 | Sign-in log (IP, device, time) and lockout after 5 failures | `security/audit.py` |
 | 24 | SMS codes for registration and password reset: CSPRNG, stored as HMAC, 5 min, 5 guesses, 3 sends per 15 min, no enumeration; a reset ends the session | `security/otp.py`, `services/sms.py`, `routers/auth.py` |
-| 30 | Fraud rules: new device, shared device or IP, password spraying, too fast answers, forked, renamed or copied GitHub project; a person decides | `security/fraud.py`, `services/github.py`, `routers/admin_fraud.py`, `routers/security_alerts.py` |
+| 30 | Fraud rules: new device, shared device or IP, password spraying, too fast answers, repeatedly broken tests, forked, renamed or copied GitHub project; a person decides | `security/fraud.py`, `services/github.py`, `routers/admin_fraud.py`, `routers/security_alerts.py` |
 | · | Role checks: candidate, interviewer, administrator; only the assigned interviewer scores | `security/deps.py`, `routers/interviewer.py` |
 | · | Append-only change log of interview, application and account decisions | `security/audit.py`, `routers/admin_fraud.py` |
 | · | Short-lived Agora tokens bound to one channel | `services/agora.py` |

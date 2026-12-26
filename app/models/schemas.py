@@ -6,7 +6,7 @@ Cross-reference: app/src/main/java/uz/tayanch/app/data/dto/*.kt
 """
 from __future__ import annotations
 
-from typing import Annotated, List, Optional
+from typing import Annotated, List, Literal, Optional
 
 from pydantic import BaseModel, BeforeValidator, Field, field_validator
 
@@ -204,6 +204,7 @@ class QuizGradeResponse(BaseModel):
     explanation: str
     xp_earned: int
     new_total_xp: int
+    timed_out: bool = False            # the answer came after the question's time
 
 
 # ----------------------------- Career (CareerDtos.kt) -------------------------
@@ -436,6 +437,19 @@ class ReadingSessionRequest(BaseModel):
     focused_sec: int = Field(ge=0, le=4 * 3600)
     distractions: int = Field(ge=0, le=500)
     completed: bool = False
+
+
+class TestEndRequest(BaseModel):
+    """The app ended a test, a card deck or a battle before its last question."""
+    id: str = Field(pattern=r"^[0-9a-f]{32}$")     # made by the app, so that a resent report counts once
+    place: Literal["QUIZ", "FLASHCARDS", "ARENA"]
+    reason: Literal["LEFT_APP", "PANEL", "CALL", "SPLIT_SCREEN", "OVERLAY", "UNPINNED", "QUIT"]
+    question_ids: List[Annotated[str, Field(max_length=60)]] = Field(default_factory=list, max_length=60)
+
+
+class TestEndResponse(BaseModel):
+    xp_lost: int
+    new_total_xp: int
 
 
 class QuestionReportRequest(BaseModel):

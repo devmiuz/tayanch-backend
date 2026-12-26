@@ -36,6 +36,8 @@ class Settings(BaseSettings):
     fraud_ip_targets: int = 5            # accounts one IP fails to open within 15 minutes
     fraud_repo_overlap: float = 0.6      # share of equal source files that makes two projects copies
     fraud_repo_min_files: int = 3        # ...and at least this many of them
+    fraud_exam_exits: int = 3            # tests broken off by leaving the app within 30 days
+
     github_token: str = ""               # optional: raises the GitHub API limit from 60 to 5000 an hour
     # The only account that sees fraud events. Created at start when both are set.
     admin_phone: str = ""
