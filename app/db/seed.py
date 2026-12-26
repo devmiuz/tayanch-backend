@@ -219,21 +219,3 @@ VACANCIES = {
                ["Docker", "Kubernetes", "CI/CD"], "Bulutli infratuzilmani avtomatlashtirish, CI/CD quvurlarini qurish va kuzatuv.",
                ["Docker", "Kubernetes", "GitHub Actions", "AWS/GCP"]),
 }
-
-# ------------------------------- Leaderboard ghosts --------------------------
-# Static "other players" merged with live users at request time so ranks are
-# computed server-side (Pillar 9). (name, level, xp)
-GHOSTS_MAJOR = [("Alisher K.", "Senior", 4520), ("Timur B.", "Middle", 1890),
-                ("Dilnoza R.", "Junior", 980), ("Sardor M.", "Junior", 760), ("Kamola S.", "Junior", 540)]
-GHOSTS_GLOBAL = [("Bekzod (Backend)", "Senior", 8120), ("Alisher K.", "Senior", 4520),
-                 ("Nigora (UI/UX)", "Middle", 2300), ("Timur B.", "Middle", 1890), ("Dilnoza R.", "Junior", 980)]
-
-# Profile copy seeded for the demo candidate (xp/rank are computed live).
-DEMO_BADGES = [
-    {"id": "b1", "title": "Birinchi qadam", "emoji": "🩸", "earned": True},
-    {"id": "b2", "title": "OWASP kashshofi", "emoji": "🛡️", "earned": True},
-    {"id": "b3", "title": "Diqqat ustasi", "emoji": "🎯", "earned": True},
-    {"id": "b4", "title": "Arena g'olibi", "emoji": "⚔️", "earned": False},
-    {"id": "b5", "title": "Senior tafakkur", "emoji": "🧠", "earned": False},
-    {"id": "b6", "title": "Mukammal test", "emoji": "💯", "earned": False},
-]

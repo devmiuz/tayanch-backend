@@ -28,11 +28,25 @@ class Settings(BaseSettings):
     login_lockout_min: int = 15       # ...within this many minutes
     trust_proxy_headers: bool = False  # read X-Forwarded-For only behind a trusted proxy
 
-    # Pillar 24 — password reset by SMS one-time code
+    # Pillar 30 — fraud detection (security/fraud.py)
+    fraud_fast_answer_sec: float = 3.0   # a right answer quicker than this is suspicious...
+    fraud_fast_answers: int = 5          # ...when this many come in a row
+    fraud_device_accounts: int = 3       # accounts used on one phone within 30 days
+    fraud_ip_accounts: int = 5           # accounts registered from one IP within a day
+    fraud_ip_targets: int = 5            # accounts one IP fails to open within 15 minutes
+    fraud_repo_overlap: float = 0.6      # share of equal source files that makes two projects copies
+    fraud_repo_min_files: int = 3        # ...and at least this many of them
+    github_token: str = ""               # optional: raises the GitHub API limit from 60 to 5000 an hour
+    # The only account that sees fraud events. Created at start when both are set.
+    admin_phone: str = ""
+    admin_password: str = ""
+
+    # Pillar 24 — SMS one-time codes (password reset, registration)
     otp_ttl_min: int = 5              # code lifetime
     otp_max_attempts: int = 5         # guesses per code
     otp_max_sends: int = 3            # codes per number...
     otp_send_window_min: int = 15     # ...per this many minutes
+    otp_max_sends_per_ip: int = 20    # same window; a campus Wi-Fi shares one address
     sms_provider: str = "console"     # console | eskiz
     eskiz_email: str = ""
     eskiz_password: str = ""
@@ -45,6 +59,13 @@ class Settings(BaseSettings):
     agora_app_id: str = ""
     agora_app_certificate: str = ""
     agora_token_ttl_sec: int = 3600
+
+    # Claude API — builds roadmaps, topic material and interests (services/ai.py)
+    anthropic_api_key: str = ""       # empty + ai_enabled: the SDK looks for its own credentials
+    ai_enabled: bool = False
+    ai_model: str = "claude-opus-5-6"
+    ai_timeout_sec: float = 60.0      # per attempt; one retry
+    ai_daily_limit: int = 200         # billed calls per day
 
     # CORS — admin panel origin
     admin_origin: str = "http://localhost:5173"

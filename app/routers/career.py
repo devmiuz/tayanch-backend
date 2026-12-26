@@ -5,36 +5,33 @@ A mock-interview request created here lands in the queue the React interviewer
 portal reads (store.requests)."""
 from __future__ import annotations
 
-from fastapi import APIRouter, Depends, HTTPException, status
+from fastapi import APIRouter, BackgroundTasks, Depends, HTTPException, status
 
-from app.db.store import User, store
+from app.db.store import Submission, User, store
 from app.models.schemas import (
     ArenaStatusDto, AssignmentStatusDto, AssignmentSubmitRequest,
     CareerHubDto, InterviewSessionDto, MockInterviewStatusDto, SimpleStatusResponse,
 )
+from app.security import fraud
 from app.security.deps import require_candidate
 from app.security.sanitizer import sanitize_text
-from app.services import agora
+from app.services import agora, github
 
 router = APIRouter(prefix="/api/v1/career", tags=["career"])
 
 ARENA_MIN_XP = 500
 MOCK_MIN_XP = 1000
 
-# Per-user assignment state (level_id -> {state, github_url}). In-memory for the
-# diploma scope; a real build persists this on the level/submission table.
-_assignments: dict[str, dict[str, dict]] = {}
+_LEVELS = {"lvl-junior": "Junior bitiruv", "lvl-middle": "Middle bitiruv"}
 
 
 def _assignment_rows(user: User) -> list[AssignmentStatusDto]:
-    state = _assignments.setdefault(user.id, {})
-    junior = state.get("lvl-junior", {"state": "AVAILABLE", "github_url": None})
-    middle_default = "AVAILABLE" if user.current_xp >= 1500 else "LOCKED"
-    middle = state.get("lvl-middle", {"state": middle_default, "github_url": None})
-    return [
-        AssignmentStatusDto(level_id="lvl-junior", level_label="Junior bitiruv", **junior),
-        AssignmentStatusDto(level_id="lvl-middle", level_label="Middle bitiruv", **middle),
-    ]
+    sent = {s.level_id: s for s in store.submissions_of(user.id)}
+    unlocked = {"lvl-junior": True, "lvl-middle": user.current_xp >= 1500}
+    return [AssignmentStatusDto(
+        level_id=level, level_label=label, github_url=sent[level].github_url if level in sent else None,
+        state=sent[level].state if level in sent else "AVAILABLE" if unlocked[level] else "LOCKED",
+    ) for level, label in _LEVELS.items()]
 
 
 @router.get("/hub", response_model=CareerHubDto)
@@ -52,11 +49,27 @@ def hub(user: User = Depends(require_candidate)) -> CareerHubDto:
 
 
 @router.post("/assignment/submit", response_model=SimpleStatusResponse)
-def submit_assignment(req: AssignmentSubmitRequest, user: User = Depends(require_candidate)) -> SimpleStatusResponse:
+def submit_assignment(req: AssignmentSubmitRequest, later: BackgroundTasks,
+                      user: User = Depends(require_candidate)) -> SimpleStatusResponse:
     url = sanitize_text(req.github_url, max_len=200)
-    if "github.com" not in url.lower():
-        raise HTTPException(status.HTTP_400_BAD_REQUEST, "GitHub havolasi talab qilinadi")
-    _assignments.setdefault(user.id, {})[req.level_id] = {"state": "PENDING", "github_url": url}
+    repo = fraud.repo_of(req.github_url)      # before sanitizing, which would hide a "javascript:"
+    if repo is None:
+        raise HTTPException(status.HTTP_400_BAD_REQUEST,
+                            "GitHub loyihasi havolasini kiriting: github.com/foydalanuvchi/loyiha")
+    if req.level_id not in _LEVELS:
+        raise HTTPException(status.HTTP_404_NOT_FOUND, "Topshiriq topilmadi")
+    submission = Submission(user_id=user.id, level_id=req.level_id, github_url=url, repo=repo)
+    for earlier in store.submissions_of(user.id):
+        if earlier.level_id == req.level_id and earlier.repo == repo:
+            submission.submitted_at = earlier.submitted_at      # sent again: still the first to hand it in
+    try:
+        fraud.look_up(submission)
+    except github.NotFound:
+        raise HTTPException(status.HTTP_400_BAD_REQUEST,
+                            "Loyiha GitHub'da topilmadi. Havola to'g'ri va loyiha ochiq (public) ekanini tekshiring")
+    store.put_submission(submission)
+    fraud.after_submission(submission)
+    later.add_task(fraud.check_waiting)
     return SimpleStatusResponse(status="PENDING", message="Tekshiruv uchun yuborildi")
 
 

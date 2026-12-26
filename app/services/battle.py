@@ -17,6 +17,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import logging
 import random
 import uuid
 from typing import Optional
@@ -24,6 +25,7 @@ from typing import Optional
 from fastapi import WebSocket
 
 from app.db import seed
+from app.db.store import store
 from app.security import ws_security
 
 WAIT_SEC = 60          # how long to look for an opponent
@@ -33,6 +35,9 @@ IDLE_SEC = 8           # silence after which a player counts as disconnected
 SEND_TIMEOUT_SEC = 5   # a peer that cannot take a frame must not stall the battle
 
 CLOSE_REPLACED = 4409  # the same user is already waiting or fighting elsewhere
+
+
+log = logging.getLogger("tayanch")
 
 
 def short_name(full_name: str) -> str:
@@ -148,7 +153,17 @@ class Battle:
             winner = a if a.score > b.score else b
         elif a.correct_sec != b.correct_sec:
             reason, winner = "speed", a if a.correct_sec < b.correct_sec else b
+        if winner is not None:
+            await self._record_win(winner)
         await self._each(lambda p: self._send_end(p, winner, reason))
+
+    @staticmethod
+    async def _record_win(p: Player) -> None:
+        """For the badge in the profile; a database error must not spoil the end of a battle."""
+        try:
+            await asyncio.to_thread(store.add_arena_win, p.user_id)
+        except Exception:
+            log.exception("The Arena win was not saved")
 
     async def _send_end(self, p: Player, winner: Optional[Player], reason: str) -> None:
         o = self.other(p)
@@ -164,6 +179,7 @@ class Battle:
         self.over = True
         self.task.cancel()
         stayed = self.other(p)
+        await self._record_win(stayed)
         await self._send_end(stayed, stayed, "forfeit")
 
 

@@ -18,6 +18,8 @@ from typing import Optional
 
 from app.db import seed
 from app.db.store import User, store
+from app.security import fraud
+from app.services import learning
 
 # Grace added to each question's duration_sec for network jitter (ms).
 _GRACE_MS = 4000
@@ -32,7 +34,9 @@ def _now() -> datetime:
     return datetime.now(timezone.utc)
 
 
-def _question(qid: str) -> Optional[dict]:
+def find_question(qid: str, user: Optional[User] = None) -> Optional[dict]:
+    if user is not None and qid.startswith("ai-"):
+        return learning.question(user, qid)
     for content in seed.CONTENT.values():
         for q in content.get("questions", []):
             if q["id"] == qid:
@@ -40,13 +44,22 @@ def _question(qid: str) -> Optional[dict]:
     return None
 
 
-def _duration_ms_for(qid: str) -> int:
-    return _question(qid).get("duration_sec", 30) * 1000 + _GRACE_MS
+def _duration_ms_for(question: dict) -> int:
+    return question.get("duration_sec", 30) * 1000 + _GRACE_MS
+
+
+def _answer_key(question: Optional[dict]) -> Optional[tuple]:
+    """(right option ids, accepted typed answers, explanation, XP)"""
+    if question is None:
+        return None
+    if "correct" in question:      # written by Claude, stored with its key
+        return set(question["correct"]), set(), question["explanation"], question["xp"]
+    return seed.ANSWER_KEY.get(question["id"])
 
 
 def start(user: User, qid: str) -> Optional[dict]:
     """Start the clock and reveal the question; None when it does not exist."""
-    question = _question(qid)
+    question = find_question(qid, user)
     if question is None or qid in _ARENA_ONLY:
         return None
     store.start_question(user.id, qid, _now())
@@ -54,7 +67,8 @@ def start(user: User, qid: str) -> Optional[dict]:
 
 
 def grade(user: User, qid: str, opts: Optional[str], input_answer: Optional[str]) -> dict:
-    spec = seed.ANSWER_KEY.get(qid)
+    question = find_question(qid, user)
+    spec = _answer_key(question)
     if spec is None:
         return {"error": "Unknown question"}
     correct_ids, correct_inputs, explanation, xp = spec
@@ -64,7 +78,7 @@ def grade(user: User, qid: str, opts: Optional[str], input_answer: Optional[str]
         return {"error": "Savol boshlanmagan"}
 
     # Server-side time check — too slow means the answer does not count.
-    timed_out = (_now() - started_at).total_seconds() * 1000 > _duration_ms_for(qid)
+    timed_out = (_now() - started_at).total_seconds() * 1000 > _duration_ms_for(question)
 
     chosen = {c for c in (opts or "").split(",") if c}
     typed = (input_answer or "").strip().lower()
@@ -80,6 +94,7 @@ def grade(user: User, qid: str, opts: Optional[str], input_answer: Optional[str]
         awarded = 0
     else:
         user.current_xp = new_total
+        fraud.after_answer(user)
 
     if timed_out:
         explanation += " (Vaqt tugadi — ball berilmadi.)"

@@ -11,13 +11,14 @@ from fastapi import APIRouter, Depends, HTTPException, Request, status
 from fastapi.responses import Response
 
 from app.db.store import User, store
+from app.routers import auth
 from app.models.schemas import (
     AcceptResponse, AuthResponse, InterviewerLoginRequest, InterviewRequestDto,
     ScoreSubmitRequest, SimpleStatusResponse,
 )
-from app.security import audit, jwt_handler
+from app.security import audit, fraud, jwt_handler
 from app.security.field_crypto import decrypt_file
-from app.security.deps import require_interviewer
+from app.security.deps import BLOCKED, require_interviewer
 from app.security.passwords import verify_password
 from app.security.sanitizer import sanitize_text
 from app.services import agora
@@ -35,7 +36,7 @@ def _req_to_dto(req) -> InterviewRequestDto:
         learning_score=c.current_xp if c else 0,
         interview_score=(req.interview_score if req.interview_score is not None else (c.interview_score if c else 0)),
         candidate_level=c.level if c else "—",
-        focus_time="4m 12s",
+        average_answer_sec=store.average_answer_sec(c.id) if c else None,
         status=req.status,
         requested_at=req.requested_at,
     )
@@ -46,9 +47,12 @@ def login(req: InterviewerLoginRequest, request: Request) -> AuthResponse:
     phone = req.phone_number.strip()
     audit.ensure_not_locked(phone)             # Pillar 23 — brute-force lockout
     user = store.by_phone(phone)
-    if user is None or user.role != "INTERVIEWER" or not verify_password(req.password, user.password_hash):
-        audit.record_login(request, phone, False, "portal", user.id if user else None, "bad_credentials")
+    if user is None or user.role not in ("INTERVIEWER", "ADMIN") or not verify_password(req.password, user.password_hash):
+        fraud.after_failed_login(
+            audit.record_login(request, phone, False, "portal", user.id if user else None, "bad_credentials"))
         raise HTTPException(status.HTTP_401_UNAUTHORIZED, "Telefon yoki parol noto'g'ri")
+    if user.blocked:
+        raise HTTPException(status.HTTP_403_FORBIDDEN, BLOCKED)
     audit.record_login(request, phone, True, "portal", user.id)
     sid = jwt_handler.new_session_id()
     user.active_sid = sid                      # single-session for the portal too
@@ -59,6 +63,10 @@ def login(req: InterviewerLoginRequest, request: Request) -> AuthResponse:
     return AuthResponse(access_token=access, refresh_token=refresh, session_id=sid, onboarded=True)
 
 
+# The portal is exempt from the app signature, /auth is not; hence its own address.
+router.post("/logout", response_model=SimpleStatusResponse)(auth.logout)
+
+
 @router.get("/requests", response_model=list[InterviewRequestDto])
 def requests(_: User = Depends(require_interviewer)) -> list[InterviewRequestDto]:
     rows = [r for r in store.list_requests() if r.status in ("PENDING", "ACCEPTED")]
@@ -67,7 +75,7 @@ def requests(_: User = Depends(require_interviewer)) -> list[InterviewRequestDto
 
 
 @router.post("/requests/{request_id}/accept", response_model=AcceptResponse)
-def accept(request_id: str, user: User = Depends(require_interviewer)) -> AcceptResponse:
+def accept(request_id: str, request: Request, user: User = Depends(require_interviewer)) -> AcceptResponse:
     req = store.get_request(request_id)
     if req is None:
         raise HTTPException(status.HTTP_404_NOT_FOUND, "So'rov topilmadi")
@@ -75,6 +83,7 @@ def accept(request_id: str, user: User = Depends(require_interviewer)) -> Accept
         raise HTTPException(status.HTTP_409_CONFLICT, "So'rov allaqachon yopilgan")
     if req.status == "ACCEPTED" and req.interviewer_id != user.id:
         raise HTTPException(status.HTTP_409_CONFLICT, "So'rovni boshqa tekshiruvchi qabul qilgan")
+    audit.record_change(request, user, "INTERVIEW_STATUS", request_id, req.candidate_id, req.status, "ACCEPTED")
     req.status = "ACCEPTED"
     req.interviewer_id = user.id
     req.channel = f"tayanch-{request_id}"
@@ -88,10 +97,15 @@ def accept(request_id: str, user: User = Depends(require_interviewer)) -> Accept
 
 
 @router.post("/requests/{request_id}/reject", response_model=SimpleStatusResponse)
-def reject(request_id: str, _: User = Depends(require_interviewer)) -> SimpleStatusResponse:
+def reject(request_id: str, request: Request, user: User = Depends(require_interviewer)) -> SimpleStatusResponse:
     req = store.get_request(request_id)
     if req is None:
         raise HTTPException(status.HTTP_404_NOT_FOUND, "So'rov topilmadi")
+    if req.status not in ("PENDING", "ACCEPTED"):
+        raise HTTPException(status.HTTP_409_CONFLICT, "So'rov allaqachon yopilgan")
+    if req.interviewer_id not in (None, user.id):
+        raise HTTPException(status.HTTP_403_FORBIDDEN, "So'rovni boshqa tekshiruvchi qabul qilgan")
+    audit.record_change(request, user, "INTERVIEW_STATUS", request_id, req.candidate_id, req.status, "REJECTED")
     req.status = "REJECTED"
     store.save_request(req)
     return SimpleStatusResponse(status="REJECTED", message="So'rov rad etildi")
@@ -114,7 +128,8 @@ def session(request_id: str, user: User = Depends(require_interviewer)) -> Accep
 
 
 @router.post("/sessions/{request_id}/score", response_model=SimpleStatusResponse)
-def submit_score(request_id: str, body: ScoreSubmitRequest, user: User = Depends(require_interviewer)) -> SimpleStatusResponse:
+def submit_score(request_id: str, body: ScoreSubmitRequest, request: Request,
+                 user: User = Depends(require_interviewer)) -> SimpleStatusResponse:
     req = store.get_request(request_id)
     if req is None:
         raise HTTPException(status.HTTP_404_NOT_FOUND, "So'rov topilmadi")
@@ -124,8 +139,12 @@ def submit_score(request_id: str, body: ScoreSubmitRequest, user: User = Depends
     candidate = store.by_id(req.candidate_id)
     if candidate is None:
         raise HTTPException(status.HTTP_404_NOT_FOUND, "Nomzod topilmadi")
-    req.interview_score = body.interview_score
-    req.notes = sanitize_text(body.notes, max_len=1000)   # Pillar 1 on notes
+    notes = sanitize_text(body.notes, max_len=1000)        # Pillar 1 on notes
+    audit.record_change(request, user, "INTERVIEW_SCORE", request_id, candidate.id,
+                        req.interview_score, body.interview_score)
+    if req.status == "COMPLETED" and notes != req.notes:
+        audit.record_change(request, user, "INTERVIEW_NOTES", request_id, candidate.id, "", "o'zgartirildi")
+    req.interview_score, req.notes = body.interview_score, notes
     req.status = "COMPLETED"
     store.save_request(req)
     candidate.interview_score = body.interview_score

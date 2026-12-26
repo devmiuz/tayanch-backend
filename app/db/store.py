@@ -12,30 +12,37 @@ The backend is chosen once at import time by `_select_storage()`.
 """
 from __future__ import annotations
 
+import logging
 import os
 import threading
 import uuid
 from abc import ABC, abstractmethod
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
-from typing import List, Optional
+from typing import List, Optional, Tuple
 
 from app.db import seed
-from app.security.passwords import hash_password
+from app.config import settings
+from app.security.passwords import hash_password, password_strength
+
+
+log = logging.getLogger("tayanch.store")
 
 
 def _now_iso() -> str:
     return datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M")
 
 
+LEVELS = (("Junior", 0), ("Strong Junior", 900), ("Middle", 1500), ("Senior", 4000))     # name, first XP
+
+
 def level_for_xp(xp: int) -> str:
-    if xp >= 4000:
-        return "Senior"
-    if xp >= 1500:
-        return "Middle"
-    if xp >= 900:
-        return "Strong Junior"
-    return "Junior"
+    return next(name for name, start in reversed(LEVELS) if xp >= start or start == 0)
+
+
+def next_level(xp: int) -> Optional[Tuple[str, int]]:
+    """(name, XP still missing) of the level above, or None at the top."""
+    return next(((name, start - xp) for name, start in LEVELS if start > xp), None)
 
 
 # ------------------------------- entities ------------------------------------
@@ -45,7 +52,7 @@ class User:
     phone: str
     full_name: str
     password_hash: str
-    role: str = "CANDIDATE"            # CANDIDATE | INTERVIEWER
+    role: str = "CANDIDATE"            # CANDIDATE | INTERVIEWER | ADMIN
     age: int = 0
     onboarded: bool = False
     major: str = ""
@@ -56,6 +63,8 @@ class User:
     completed_content: set = field(default_factory=set)
     active_sid: Optional[str] = None   # single live session (Pillar 15)
     refresh_jti: Optional[str] = None  # current valid refresh token id (rotation)
+    arena_wins: int = 0                # changed only by Storage.add_arena_win
+    blocked: bool = False              # changed only by Storage.set_blocked, never by save_user
 
     @property
     def level(self) -> str:
@@ -99,9 +108,10 @@ class LoginEvent:
     ip: str
     success: bool
     user_id: Optional[str] = None      # None when the phone is not registered
-    channel: str = "app"               # app | portal | reset
+    channel: str = "app"               # app | portal | register | reset
     user_agent: str = ""
     reason: str = ""
+    device_id: str = ""                # which installation; empty in rows older than the column
     created_at: datetime = field(default_factory=lambda: datetime.now(timezone.utc))
     id: str = field(default_factory=lambda: uuid.uuid4().hex)
 
@@ -120,13 +130,83 @@ class Resume:
 
 @dataclass
 class PasswordReset:
-    """Pending SMS reset for one phone (keyed by blind index, never the number)."""
+    """Pending SMS code for one phone (keyed by blind index, never the number)."""
     phone_index: str
     window_start: datetime
     sends: int = 0
     code_hash: Optional[str] = None    # HMAC of the code; None for unknown numbers
     expires_at: Optional[datetime] = None
     attempts: int = 0
+
+
+@dataclass
+class FraudEvent:
+    """Something suspicious found by security/fraud.py, waiting for a person to judge."""
+    rule: str
+    score: int                         # 0-100
+    detail: str
+    subject: str                       # what it is about; one event per rule and subject a day
+    user_id: Optional[str] = None      # None: no single account, e.g. password guessing from one IP
+    ip: str = ""
+    device_id: str = ""
+    device_name: str = ""
+    owner_answer: str = ""             # MINE | NOT_MINE, from the account's owner
+    status: str = "NEW"                # NEW | CONFIRMED | DISMISSED
+    reviewed_by: Optional[str] = None
+    created_at: datetime = field(default_factory=lambda: datetime.now(timezone.utc))
+    id: str = field(default_factory=lambda: uuid.uuid4().hex)
+
+
+@dataclass
+class Submission:
+    """A capstone repository. `repo` is "owner/name" in lower case, for comparison."""
+    user_id: str
+    level_id: str
+    github_url: str
+    repo: str
+    state: str = "PENDING"
+    submitted_at: datetime = field(default_factory=lambda: datetime.now(timezone.utc))
+    # What services/github.py found out; `checked` stays False while GitHub is unreachable.
+    checked: bool = False
+    root_id: Optional[int] = None
+    forked_from: str = ""
+    files: List[str] = field(default_factory=list)
+
+
+@dataclass
+class ReadingSession:
+    """One visit to an article, as measured by the app. It earns nothing; it only feeds
+    the candidate's own profile, so there is no reason to forge it."""
+    user_id: str
+    content_id: str
+    focused_sec: int
+    distractions: int                  # left the app or stopped reacting
+    completed: bool
+    created_at: datetime = field(default_factory=lambda: datetime.now(timezone.utc))
+    id: str = field(default_factory=lambda: uuid.uuid4().hex)
+
+
+@dataclass
+class AuditEntry:
+    """Who changed what. Entries are only ever added: Storage has no way to edit or
+    remove one, and they stay when the account or the application is deleted."""
+    actor_id: str
+    action: str                        # see ACTIONS in routers/admin_fraud.py
+    target: str                        # id of the interview, application, account...
+    subject_id: Optional[str]          # the user it concerns
+    old: str
+    new: str
+    ip: str = ""
+    created_at: datetime = field(default_factory=lambda: datetime.now(timezone.utc))
+    id: str = field(default_factory=lambda: uuid.uuid4().hex)
+
+
+@dataclass
+class QuestionReport:
+    user_id: str
+    question_id: str
+    reason: str
+    created_at: datetime = field(default_factory=lambda: datetime.now(timezone.utc))
 
 
 # ------------------------------- interface -----------------------------------
@@ -144,6 +224,10 @@ class Storage(ABC):
     def add_user(self, user: User) -> None: ...
     @abstractmethod
     def save_user(self, user: User) -> None: ...
+
+    @abstractmethod
+    def end_session(self, user_id: str, sid: str) -> None:
+        """Sign-out. Does nothing when the user has signed in again since."""
 
     def create_candidate(self, phone: str, full_name: str, age: int, password_hash: str) -> User:
         user = User(id=str(uuid.uuid4()), phone=phone, full_name=full_name,
@@ -163,6 +247,55 @@ class Storage(ABC):
         """Atomically close a started question and add its XP. Returns the new XP
         total, or None when it was already answered (nothing changes)."""
 
+    @abstractmethod
+    def xp_by_question(self, user_id: str) -> dict:
+        """question id -> XP its first answer earned (0: wrong or late)."""
+
+    @abstractmethod
+    def add_arena_win(self, user_id: str) -> None: ...
+
+    # Rankings: candidates who finished the profile setup and are not blocked;
+    # `major` None means every major.
+    @abstractmethod
+    def top_candidates(self, major: Optional[str], limit: int, without: str) -> List[Tuple[str, int]]:
+        """(full name, XP) of the best ones, best first, leaving out the user `without`."""
+
+    @abstractmethod
+    def candidates_above(self, xp: int, major: Optional[str] = None) -> int:
+        """How many of them have more XP than this."""
+
+    @abstractmethod
+    def answer_times(self, user_id: str, limit: int) -> List[Tuple[float, int]]:
+        """(seconds taken, XP earned) of the latest answers, newest first."""
+
+    @abstractmethod
+    def xp_since(self, user_id: str, since: datetime) -> int:
+        """XP earned with answers given since then."""
+
+    def average_answer_sec(self, user_id: str) -> Optional[int]:
+        times = [sec for sec, _ in self.answer_times(user_id, 200)]
+        return round(sum(times) / len(times)) if times else None
+
+    # reading sessions
+    @abstractmethod
+    def add_reading(self, session: ReadingSession) -> None: ...
+    @abstractmethod
+    def readings_since(self, user_id: str, since: datetime) -> List[ReadingSession]: ...
+
+    # reports about questions (one per user and question)
+    @abstractmethod
+    def put_report(self, report: QuestionReport) -> None: ...
+    @abstractmethod
+    def list_reports(self, limit: int = 200) -> List[QuestionReport]: ...
+
+    # capstone submissions (one per user and level)
+    @abstractmethod
+    def put_submission(self, submission: Submission) -> None: ...
+    @abstractmethod
+    def submissions_of(self, user_id: str) -> List[Submission]: ...
+    @abstractmethod
+    def all_submissions(self) -> List[Submission]: ...
+
     # majors (seed list + dynamically registered custom ones)
     @abstractmethod
     def add_major(self, name: str) -> dict: ...
@@ -171,6 +304,13 @@ class Storage(ABC):
 
     def majors(self) -> List[dict]:
         return seed.MAJORS + self._dynamic_majors()
+
+    # AI-made documents (roadmaps, topic material, interests), written once
+    @abstractmethod
+    def get_ai_doc(self, key: str) -> Optional[dict]: ...
+    @abstractmethod
+    def put_ai_doc(self, key: str, data: dict) -> None:
+        """Keeps the first version: ids of its questions may already be in use."""
 
     # interview requests
     @abstractmethod
@@ -229,11 +369,35 @@ class Storage(ABC):
     def login_events_for(self, user_id: str, limit: int = 10) -> List[LoginEvent]: ...
     @abstractmethod
     def failed_logins_since(self, phone_index: str, since: datetime) -> int: ...
+    @abstractmethod
+    def login_events(self, since: datetime, **where) -> List[LoginEvent]:
+        """Events since then whose fields equal `where`, e.g. ip="…", success=True."""
+
+    # change log
+    @abstractmethod
+    def add_audit(self, entry: AuditEntry) -> None: ...
+    @abstractmethod
+    def audit_log(self, limit: int = 200) -> List[AuditEntry]:
+        """Newest first."""
+
+    # fraud events
+    @abstractmethod
+    def add_fraud_event(self, event: FraudEvent) -> None: ...
+    @abstractmethod
+    def get_fraud_event(self, event_id: str) -> Optional[FraudEvent]: ...
+    @abstractmethod
+    def save_fraud_event(self, event: FraudEvent) -> None: ...
+    @abstractmethod
+    def fraud_events(self, since: datetime, **where) -> List[FraudEvent]:
+        """Newest first; `where` as in login_events."""
+    @abstractmethod
+    def set_blocked(self, user_id: str, blocked: bool) -> None:
+        """Blocking also ends the user's session."""
 
     def recent_failures(self, phone_index: str, minutes: int) -> int:
         return self.failed_logins_since(phone_index, datetime.now(timezone.utc) - timedelta(minutes=minutes))
 
-    # password resets (SMS one-time codes)
+    # SMS one-time codes
     @abstractmethod
     def get_reset(self, phone_index: str) -> Optional[PasswordReset]: ...
     @abstractmethod
@@ -287,6 +451,24 @@ def seed_initial(storage: Storage) -> None:
         storage.upsert_vacancy(vid, dict(data))
 
 
+def seed_admin(storage: Storage) -> None:
+    """Creates the administrator from TAYANCH_ADMIN_PHONE / _PASSWORD. There is no
+    default one: a published password would open every fraud event."""
+    phone, password = settings.admin_phone.strip(), settings.admin_password
+    if not phone or not password:
+        return
+    existing = storage.by_phone(phone)
+    if existing is not None:
+        if existing.role != "ADMIN":
+            log.error("TAYANCH_ADMIN_PHONE belongs to a %s account; no administrator was created", existing.role)
+        return
+    if not password_strength(password)["ok"]:
+        log.error("TAYANCH_ADMIN_PASSWORD is too weak; no administrator was created")
+        return
+    storage.add_user(User(id=str(uuid.uuid4()), phone=phone, full_name="Administrator",
+                          password_hash=hash_password(password), role="ADMIN", onboarded=True))
+
+
 # --------------------------- in-memory backend -------------------------------
 class InMemoryStorage(Storage):
     def __init__(self) -> None:
@@ -298,12 +480,19 @@ class InMemoryStorage(Storage):
         self._logos: dict[str, bytes] = {}
         self._applications: dict[str, Application] = {}
         self._majors: List[dict] = []
+        self._ai_docs: dict[str, dict] = {}
         self._logins: List[LoginEvent] = []
         self._resumes: dict[str, Resume] = {}
         self._resets: dict[str, PasswordReset] = {}
         self._started: dict[tuple[str, str], datetime] = {}
-        self._answered: set[tuple[str, str]] = set()
+        self._answered: dict[tuple[str, str], tuple[datetime, int]] = {}      # when, XP
+        self._reports: dict[tuple[str, str], QuestionReport] = {}
+        self._submissions: dict[tuple[str, str], Submission] = {}
+        self._fraud: dict[str, FraudEvent] = {}
+        self._readings: List[ReadingSession] = []
+        self._audit: List[AuditEntry] = []
         seed_initial(self)
+        seed_admin(self)
 
     def by_phone(self, phone):
         uid = self._phone_index.get(phone)
@@ -321,6 +510,12 @@ class InMemoryStorage(Storage):
         self._users[user.id] = user
         self._phone_index[user.phone] = user.id
 
+    def end_session(self, user_id, sid):
+        with self._lock:
+            user = self._users.get(user_id)
+            if user is not None and user.active_sid == sid:
+                user.active_sid = user.refresh_jti = None
+
     def start_question(self, user_id, question_id, now):
         key = (user_id, question_id)
         with self._lock:
@@ -334,10 +529,58 @@ class InMemoryStorage(Storage):
         with self._lock:
             if (user_id, question_id) in self._answered:
                 return None
-            self._answered.add((user_id, question_id))
+            self._answered[(user_id, question_id)] = (datetime.now(timezone.utc), xp)
             user = self._users[user_id]
             user.current_xp += xp
             return user.current_xp
+
+    def xp_by_question(self, user_id):
+        return {qid: xp for (uid, qid), (_, xp) in list(self._answered.items()) if uid == user_id}
+
+    def add_arena_win(self, user_id):
+        with self._lock:
+            self._users[user_id].arena_wins += 1
+
+    def _ranked_users(self, major):
+        return [u for u in list(self._users.values()) if u.role == "CANDIDATE" and u.onboarded
+                and not u.blocked and major in (None, u.major)]
+
+    def top_candidates(self, major, limit, without):
+        best = sorted((u for u in self._ranked_users(major) if u.id != without),
+                      key=lambda u: (-u.current_xp, u.full_name))
+        return [(u.full_name, u.current_xp) for u in best[:limit]]
+
+    def candidates_above(self, xp, major=None):
+        return sum(u.current_xp > xp for u in self._ranked_users(major))
+
+    def answer_times(self, user_id, limit):
+        done = [(at, (at - self._started[key]).total_seconds(), xp)
+                for key, (at, xp) in list(self._answered.items()) if key[0] == user_id]
+        return [(sec, xp) for _, sec, xp in sorted(done, reverse=True)[:limit]]
+
+    def xp_since(self, user_id, since):
+        return sum(xp for (uid, _), (at, xp) in list(self._answered.items()) if uid == user_id and at >= since)
+
+    def add_reading(self, session):
+        self._readings.append(session)
+
+    def readings_since(self, user_id, since):
+        return [r for r in list(self._readings) if r.user_id == user_id and r.created_at >= since]
+
+    def put_report(self, report):
+        self._reports[(report.user_id, report.question_id)] = report
+
+    def list_reports(self, limit=200):
+        return sorted(self._reports.values(), key=lambda r: r.created_at, reverse=True)[:limit]
+
+    def put_submission(self, submission):
+        self._submissions[(submission.user_id, submission.level_id)] = submission
+
+    def submissions_of(self, user_id):
+        return [s for s in list(self._submissions.values()) if s.user_id == user_id]
+
+    def all_submissions(self):
+        return list(self._submissions.values())
 
     def add_major(self, name):
         m = {"id": f"m-{uuid.uuid4().hex[:6]}", "name": name}
@@ -346,6 +589,12 @@ class InMemoryStorage(Storage):
 
     def _dynamic_majors(self):
         return self._majors
+
+    def get_ai_doc(self, key):
+        return self._ai_docs.get(key)
+
+    def put_ai_doc(self, key, data):
+        self._ai_docs.setdefault(key, data)
 
     def add_request(self, req):
         with self._lock:
@@ -411,7 +660,37 @@ class InMemoryStorage(Storage):
     def failed_logins_since(self, phone_index, since):
         return sum(1 for e in self._logins
                    if e.phone_index == phone_index and not e.success
-                   and e.channel != "reset" and e.created_at >= since)
+                   and e.channel in ("app", "portal") and e.created_at >= since)
+
+    def login_events(self, since, **where):
+        return [e for e in list(self._logins)
+                if e.created_at >= since and all(getattr(e, k) == v for k, v in where.items())]
+
+    def add_audit(self, entry):
+        self._audit.append(entry)
+
+    def audit_log(self, limit=200):
+        return self._audit[::-1][:limit]
+
+    def add_fraud_event(self, event):
+        self._fraud[event.id] = event
+
+    def get_fraud_event(self, event_id):
+        return self._fraud.get(event_id)
+
+    def save_fraud_event(self, event):
+        self._fraud[event.id] = event
+
+    def fraud_events(self, since, **where):
+        rows = [e for e in list(self._fraud.values())
+                if e.created_at >= since and all(getattr(e, k) == v for k, v in where.items())]
+        return sorted(rows, key=lambda e: e.created_at, reverse=True)
+
+    def set_blocked(self, user_id, blocked):
+        user = self._users[user_id]
+        user.blocked = blocked
+        if blocked:
+            user.active_sid = user.refresh_jti = None
 
     def get_reset(self, phone_index):
         return self._resets.get(phone_index)

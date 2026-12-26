@@ -3,20 +3,19 @@
 * Major deduplication — when a user types a custom major, compare it to existing
   majors with Levenshtein-ratio similarity. >= 0.85 means it is a typo/word-order
   variant, so map to the existing entry instead of creating a duplicate.
-* AI interest generation — if a major has fewer than 5 mapped interests, a real
-  build asks an LLM for professional spheres and persists them. Here that call is
-  stubbed by a deterministic generator (clearly flagged ai_generated=true) so the
-  flow is demonstrable offline; the seam where the LLM call goes is marked below.
+* AI interest generation — if a major has fewer than 5 mapped interests, Claude
+  lists professional fields for it (services/learning.py). Without AI a fixed
+  general list is served and ai_generated stays false.
 
 All free-text passes through the sanitizer first (Pillar 1).
 """
 from __future__ import annotations
 
-import uuid
-
 from app.db import seed
 from app.db.store import store
 from app.security.sanitizer import sanitize_text
+from app.services import learning
+from app.services.ai import AiUnavailable
 
 
 def _levenshtein(a: str, b: str) -> int:
@@ -41,7 +40,7 @@ def _similarity(a: str, b: str) -> float:
     return 1.0 - _levenshtein(a, b) / longest
 
 
-def resolve_major(raw_major: str, threshold: float = 0.85) -> str:
+def resolve_major(raw_major: str, threshold: float = 0.85, register: bool = True) -> str:
     """Return the canonical major name, mapping near-duplicates onto existing
     entries and registering genuinely new majors (sanitized)."""
     clean = sanitize_text(raw_major, max_len=80)
@@ -55,33 +54,22 @@ def resolve_major(raw_major: str, threshold: float = 0.85) -> str:
     if best_score >= threshold:
         return best_name  # typo / variant → reuse canonical
     # New major: persist it so future users match against it.
-    store.add_major(clean)
+    if register:
+        store.add_major(clean)
     return clean
 
 
-def _generate_interests_via_llm(major: str) -> list[dict]:
-    """STUB for the server-side LLM call. In production:
-
-        prompt = ("List 10 professional job spheres / tech stacks for a graduate "
-                  f"with a degree in '{major}'. Return a JSON array of strings.")
-        spheres = anthropic_client.messages.create(model="claude-opus-4-8", ...)
-
-    We return a deterministic, generic set so the offline demo still proves the
-    'fewer than 5 → generate & persist' branch and the ai_generated flag.
-    """
-    base = ["Web Development", "Data Engineering", "Cloud", "Product Analytics",
-            "QA Automation", "DevOps", "Mobile Development", "UI/UX Design"]
-    return [{"id": f"ai-{uuid.uuid4().hex[:6]}", "name": n} for n in base]
-
-
 def interests_for_major(major: str, page: int) -> tuple[list[dict], bool, bool]:
-    """Returns (page_items, has_more, ai_generated)."""
-    items = seed.INTERESTS_BY_MAJOR.get(major)
+    """Returns (page_items, has_more, ai_generated). A major with fewer than 5
+    mapped interests gets a list from Claude, stored after the first request."""
+    items = seed.INTERESTS_BY_MAJOR.get(major, [])
     ai_generated = False
-    if not items or len(items) < 5:
-        items = _generate_interests_via_llm(major)
-        seed.INTERESTS_BY_MAJOR[major] = items  # persist (won't re-ask the LLM)
-        ai_generated = True
+    if len(items) < 5:
+        try:
+            items = learning.suggest_interests(major)
+            ai_generated = True
+        except AiUnavailable:
+            items = learning.SAMPLE_INTERESTS
 
     size = seed.INTERESTS_PAGE_SIZE
     start = max(0, (page - 1) * size)

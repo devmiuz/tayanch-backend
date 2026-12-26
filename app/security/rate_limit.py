@@ -1,6 +1,6 @@
 """Pillar 18 — Anti-DDoS / rate limiting with a per-client token bucket.
 
-Each client (keyed by auth subject when present, else IP) gets a bucket of
+Each client (the user of a valid access token, else the IP address) gets a bucket of
 `capacity` tokens that refills at `refill_per_sec`. A request costs one token;
 an empty bucket yields HTTP 429 with a Retry-After hint. A bucket smooths bursts
 while capping sustained throughput — the textbook shape the thesis describes.
@@ -11,11 +11,16 @@ import time
 from dataclasses import dataclass, field
 from typing import Optional
 
+import jwt
 from starlette.middleware.base import BaseHTTPMiddleware
 from starlette.requests import Request
 from starlette.responses import JSONResponse
 
 from app.config import settings
+from app.security import jwt_handler
+from app.security.audit import client_ip
+
+_MAX_BUCKETS = 10_000
 
 
 @dataclass
@@ -32,17 +37,27 @@ class RateLimitMiddleware(BaseHTTPMiddleware):
         self._buckets: dict[str, _Bucket] = {}
 
     def _client_key(self, request: Request) -> str:
-        auth = request.headers.get("authorization", "")
-        if auth.startswith("Bearer "):
-            return f"tok:{auth[7:40]}"  # coarse identity without decoding here
-        client = request.client
-        return f"ip:{client.host if client else 'unknown'}"
+        # The signature is checked first: a made-up token must not buy a fresh bucket.
+        scheme, _, token = request.headers.get("authorization", "").partition(" ")
+        if scheme == "Bearer":
+            try:
+                return f"user:{jwt_handler.decode(token, expected_typ='access')['sub']}"
+            except (jwt.InvalidTokenError, KeyError):
+                pass
+        return f"ip:{client_ip(request)}"
+
+    def _forget_idle(self, now: float) -> None:
+        """Buckets that have refilled completely carry no information."""
+        full_after = self.capacity / self.refill
+        self._buckets = {k: b for k, b in self._buckets.items() if now - b.updated < full_after}
 
     async def dispatch(self, request: Request, call_next):
         key = self._client_key(request)
         now = time.monotonic()
         bucket = self._buckets.get(key)
         if bucket is None:
+            if len(self._buckets) >= _MAX_BUCKETS:
+                self._forget_idle(now)
             bucket = self._buckets[key] = _Bucket(tokens=self.capacity)
 
         # Refill proportional to elapsed time, capped at capacity.

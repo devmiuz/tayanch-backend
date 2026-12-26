@@ -14,14 +14,19 @@ os.environ["TAYANCH_DB_KEY"] = base64.b64encode(b"d" * 32).decode()
 os.environ["TAYANCH_RSA_KEY_PATH"] = os.path.join(tempfile.mkdtemp(), "rsa.pem")
 os.environ["TAYANCH_JWT_SECRET"] = "test-secret-" * 6
 os.environ["TAYANCH_RATE_CAPACITY"] = "100000"
+os.environ["TAYANCH_OTP_MAX_SENDS_PER_IP"] = "100000"
+os.environ["TAYANCH_FRAUD_IP_ACCOUNTS"] = "100000"      # every test signs up from one address
 os.environ["TAYANCH_SMS_PROVIDER"] = "console"
 os.environ["TAYANCH_REQUIRE_APP_SIGNATURE"] = "false"
+os.environ["TAYANCH_ANTHROPIC_API_KEY"] = ""      # tests never call the real model
+os.environ["TAYANCH_AI_ENABLED"] = "false"
 
 import pytest  # noqa: E402
 from fastapi.testclient import TestClient  # noqa: E402
 
 from app.main import app  # noqa: E402
 from app.routers import auth  # noqa: E402
+from app.services import github  # noqa: E402
 
 
 @pytest.fixture
@@ -39,5 +44,9 @@ def sms(monkeypatch):
 
 @pytest.fixture(autouse=True)
 def no_network(monkeypatch):
-    """The HIBP lookup would make the tests depend on the internet."""
+    """The HIBP and GitHub lookups would make the tests depend on the internet."""
     monkeypatch.setattr(auth, "breach_count", lambda password: 0)
+
+    def offline(repo):
+        raise github.Unavailable("test")
+    monkeypatch.setattr(github, "inspect", offline)

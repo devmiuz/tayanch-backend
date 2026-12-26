@@ -22,9 +22,9 @@ def majors(_: User = Depends(require_candidate)) -> MajorsResponse:
 
 
 @router.get("/interests", response_model=InterestsResponse)
-def interests(page: int = 1, user: User = Depends(require_candidate)) -> InterestsResponse:
-    # Interests are scoped to the user's major; default to the primary major.
-    major = user.major or "Kiberxavfsizlikni boshqarish"
+def interests(page: int = 1, major: str = "", user: User = Depends(require_candidate)) -> InterestsResponse:
+    # The major being picked on the onboarding screen, else the saved one.
+    major = matching.resolve_major(major, register=False) or user.major or "Kiberxavfsizlikni boshqarish"
     items, has_more, ai = matching.interests_for_major(major, page)
     return InterestsResponse(
         interests=[InterestDto(**i) for i in items],

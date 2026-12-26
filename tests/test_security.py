@@ -13,6 +13,7 @@ import pytest
 import sqlalchemy as sa
 
 from app.db.store import store
+from app.routers import auth as auth_router
 from app.services import agora, grading
 
 PASSWORD = "Kuchli-Parol-2026!"
@@ -37,11 +38,24 @@ def login(client, phone, password):
     return client.post("/api/v1/auth/login", json={"phone_number": phone, "password": password})
 
 
-def register(client):
+def sms_code(client, phone):
+    """Asks for a registration code and reads it from the outgoing SMS."""
+    sent = []
+    with pytest.MonkeyPatch.context() as mp:
+        mp.setattr(auth_router, "send_sms", lambda _, text: sent.append(text))
+        resp = client.post("/api/v1/auth/register/code", json={"phone_number": phone})
+    assert resp.status_code == 200, resp.text
+    return re.search(r"\d{6}", sent[0])[0]
+
+
+def sign_up(client, phone, code, headers=None):
+    return client.post("/api/v1/auth/register", headers=headers, json={
+        "phone_number": phone, "full_name": "Sinov Nomzod", "age": 22, "password": PASSWORD, "code": code})
+
+
+def register(client, headers=None):
     phone = new_phone()
-    resp = client.post("/api/v1/auth/register", json={
-        "phone_number": phone, "full_name": "Sinov Nomzod", "age": 22, "password": PASSWORD})
-    return phone, bearer(resp)
+    return phone, bearer(sign_up(client, phone, sms_code(client, phone), headers))
 
 
 def upload(client, auth, data=PDF, name="cv.pdf"):
@@ -270,7 +284,7 @@ def test_t27_question_text_is_revealed_only_when_it_starts(client):
         body = client.get(f"/api/v1/content/{quiz}", headers=auth).json()
         assert body["question_ids"] and "questions" not in body
         for qid in body["question_ids"]:
-            text = grading._question(qid)["text"]
+            text = grading.find_question(qid)["text"]
             assert text not in str(body)
             shown = client.post("/api/v1/quiz/start", headers=auth, params={"qid": qid}).json()
             assert shown["text"] == text and "correct" not in str(shown)

@@ -29,7 +29,7 @@ from app.config import settings
 
 _WINDOW_SEC = 300
 # Endpoints reachable before the app can sign (and the docs/health probes).
-_EXEMPT_PREFIXES = ("/docs", "/openapi.json", "/redoc", "/health", "/api/v1/interviewer")
+_EXEMPT_PREFIXES = ("/docs", "/openapi.json", "/redoc", "/health", "/api/v1/interviewer", "/api/v1/admin")
 _seen_nonces: dict[str, float] = {}
 
 

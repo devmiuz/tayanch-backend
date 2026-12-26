@@ -24,8 +24,12 @@ def client(monkeypatch):
         yield c
 
 
+met = []
+
+
 def fighter(client, xp=600):
     phone, auth = register(client)
+    met.append(phone)
     user = store.by_phone(phone)
     user.current_xp = xp
     store.save_user(user)
@@ -94,9 +98,15 @@ def refused(client, headers):
     return e.value.code
 
 
+def wins():
+    return {p: store.by_phone(p).arena_wins for p in met}
+
+
 def test_better_score_wins(client):
+    before = sum(wins().values())
     with match(client) as (a, b):
         ea, eb = play(a, b, right, wrong)
+    assert sum(wins().values()) - before == 1
     assert (ea["winner"], ea["reason"], ea["your_score"], ea["opponent_score"]) == ("YOU", "score", 5, 0)
     assert (eb["winner"], eb["your_score"], eb["opponent_score"]) == ("OPPONENT", 0, 5)
 

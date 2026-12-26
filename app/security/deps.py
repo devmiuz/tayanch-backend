@@ -20,6 +20,8 @@ from app.security import jwt_handler
 _UNAUTH = HTTPException(status.HTTP_401_UNAUTHORIZED, "Avtorizatsiya talab qilinadi",
                         headers={"WWW-Authenticate": "Bearer"})
 
+BLOCKED = "Hisobingiz bloklangan. Qo'llab-quvvatlash xizmatiga murojaat qiling"
+
 
 def _bearer(authorization: Optional[str]) -> str:
     if not authorization or not authorization.startswith("Bearer "):
@@ -40,6 +42,8 @@ def current_user(authorization: Optional[str] = Header(default=None)) -> User:
     user = store.by_id(claims.get("sub", ""))
     if user is None:
         raise _UNAUTH
+    if user.blocked:
+        raise HTTPException(status.HTTP_401_UNAUTHORIZED, BLOCKED)
     # Single-session concurrency: the token's sid must be the live one.
     if user.active_sid is None or claims.get("sid") != user.active_sid:
         raise HTTPException(status.HTTP_401_UNAUTHORIZED,
@@ -57,4 +61,10 @@ def require_candidate(user: User = Depends(current_user)) -> User:
 def require_interviewer(user: User = Depends(current_user)) -> User:
     if user.role != "INTERVIEWER":
         raise HTTPException(status.HTTP_403_FORBIDDEN, "Faqat tekshiruvchilar uchun")
+    return user
+
+
+def require_admin(user: User = Depends(current_user)) -> User:
+    if user.role != "ADMIN":
+        raise HTTPException(status.HTTP_403_FORBIDDEN, "Faqat administrator uchun")
     return user

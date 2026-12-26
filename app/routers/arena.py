@@ -47,7 +47,7 @@ def check_entry(user: User = Depends(require_candidate)) -> SimpleStatusResponse
 
 def _refusal(ws: WebSocket, user: User | None, sid: str | None) -> int:
     """Close code for a socket that may not enter, 0 when it may."""
-    if user is None or user.active_sid is None or sid != user.active_sid:
+    if user is None or user.blocked or user.active_sid is None or sid != user.active_sid:
         return 4401
     if not ws_security.origin_allowed(ws.headers.get("origin")):
         return 4403

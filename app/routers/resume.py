@@ -1,4 +1,4 @@
-"""Candidate resume (CV) upload and the candidate's own login history.
+"""Candidate resume (CV) upload.
 
 Pillar 22 — the PDF is validated, then encrypted with AES-256-GCM
 (field_crypto.encrypt_file) before it reaches storage; the database only ever
@@ -22,7 +22,7 @@ from fastapi.responses import Response
 
 from app.config import settings
 from app.db.store import Resume, User, store
-from app.models.schemas import LoginEventDto, ResumeInfoDto, SimpleStatusResponse
+from app.models.schemas import ResumeInfoDto, SimpleStatusResponse
 from app.security.deps import require_candidate
 from app.security.field_crypto import decrypt_file, encrypt_file
 
@@ -83,11 +83,3 @@ def delete_resume(user: User = Depends(require_candidate)) -> SimpleStatusRespon
     if not store.delete_resume(user.id):
         raise HTTPException(status.HTTP_404_NOT_FOUND, "Rezyume yuklanmagan")
     return SimpleStatusResponse(status="DELETED", message="Rezyume o'chirildi")
-
-
-@router.get("/logins", response_model=list[LoginEventDto])
-def my_logins(user: User = Depends(require_candidate)) -> list[LoginEventDto]:
-    """The candidate's last 10 sign-ins, so they can spot one that was not theirs."""
-    return [LoginEventDto(ip=e.ip, channel=e.channel, success=e.success, user_agent=e.user_agent,
-                          created_at=e.created_at.strftime("%Y-%m-%d %H:%M"))
-            for e in store.login_events_for(user.id)]

@@ -4,19 +4,15 @@
 /quiz/grade  — Zero-Trust grading (Pillar 3) + server-side time check (Pillar 4).
                GET with query params, matching the Android repository call:
                TayanchRepository.gradeQuestion → client.get(quizGrade){ qid,opts,input }.
-/quiz/report — accepts the programmatic screenshot for a flagged question and
-               runs it through the malicious-file sanitizer (Pillar 6).
+/quiz/report — stores what a candidate says is wrong with a question.
 """
 from __future__ import annotations
 
-from typing import Optional
+from fastapi import APIRouter, Depends, HTTPException, status
 
-from fastapi import APIRouter, Depends, File, Form, HTTPException, UploadFile, status
-
-from app.db.store import User
-from app.models.schemas import QuizGradeResponse, QuizQuestionDto, SimpleStatusResponse
+from app.db.store import QuestionReport, User, store
+from app.models.schemas import QuestionReportRequest, QuizGradeResponse, QuizQuestionDto, SimpleStatusResponse
 from app.security.deps import require_candidate
-from app.security.images import sanitize_image
 from app.security.sanitizer import sanitize_text
 from app.services import grading
 
@@ -45,17 +41,10 @@ def grade(
 
 
 @router.post("/report", response_model=SimpleStatusResponse)
-async def report(
-    question_id: str = Form(...),
-    reason: str = Form(""),
-    screenshot: Optional[UploadFile] = File(default=None),
-    _: User = Depends(require_candidate),
-) -> SimpleStatusResponse:
-    sanitize_text(reason, max_len=300)  # neutralise any injected payload
-    if screenshot is not None:
-        raw = await screenshot.read()
-        try:
-            sanitize_image(raw)         # magic-number check + re-encode (Pillar 6)
-        except ValueError as exc:
-            raise HTTPException(status.HTTP_400_BAD_REQUEST, str(exc))
-    return SimpleStatusResponse(status="RECEIVED", message="Hisobot qabul qilindi. Rahmat!")
+def report(req: QuestionReportRequest, user: User = Depends(require_candidate)) -> SimpleStatusResponse:
+    """The administrator reads these (GET /admin/reports). A second report about the
+    same question replaces the first."""
+    if grading.find_question(req.question_id, user) is None:
+        raise HTTPException(status.HTTP_404_NOT_FOUND, "Savol topilmadi")
+    store.put_report(QuestionReport(user.id, req.question_id, sanitize_text(req.reason, max_len=300)))
+    return SimpleStatusResponse(status="RECEIVED", message="Shikoyat qabul qilindi. Rahmat!")

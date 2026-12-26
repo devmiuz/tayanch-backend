@@ -20,6 +20,7 @@ class RegisterRequest(BaseModel):
     full_name: str
     age: int
     password: str
+    code: str = Field(min_length=4, max_length=8)     # SMS code, proves the number is theirs
     enc: Optional[str] = None
 
 
@@ -157,6 +158,7 @@ class LevelDto(BaseModel):
 
 class RoadmapResponse(BaseModel):
     levels: List[LevelDto]
+    source: str = "SAMPLE"          # AI | SAMPLE — the app tells the user which one it shows
 
 
 # ----------------------------- Content (ContentDtos.kt) -----------------------
@@ -356,7 +358,7 @@ class InterviewRequestDto(BaseModel):
     learning_score: int
     interview_score: int
     candidate_level: str
-    focus_time: str
+    average_answer_sec: Optional[int]  # None until a question is answered
     status: str  # PENDING | ACCEPTED | REJECTED | COMPLETED
     requested_at: str
 
@@ -381,6 +383,71 @@ class LoginEventDto(BaseModel):
     channel: str
     success: bool
     user_agent: str
+    this_device: bool
+    created_at: str
+
+
+class SecurityAlertDto(BaseModel):
+    """A sign-in from a new device, waiting for the owner's answer."""
+    id: str
+    device: str
+    ip: str
+    created_at: str
+
+
+class AlertAnswer(BaseModel):
+    mine: bool
+
+
+class FraudEventDto(BaseModel):
+    id: str
+    rule: str
+    title: str
+    detail: str
+    score: int
+    status: str                        # NEW | CONFIRMED | DISMISSED
+    user_id: Optional[str]
+    user_name: Optional[str]
+    user_risk: int                     # all open and confirmed events of the account
+    blocked: bool
+    ip: str
+    device: str
+    owner_answer: str                  # "" | MINE | NOT_MINE
+    created_at: str
+
+
+class AuditEntryDto(BaseModel):
+    id: str
+    action: str                        # what was changed, in words
+    actor: str
+    subject: str                       # whose score, application or account
+    target: str
+    old: str
+    new: str
+    ip: str
+    created_at: str
+
+
+class LogoutRequest(BaseModel):
+    token: str = Field(max_length=2000)
+
+
+class ReadingSessionRequest(BaseModel):
+    focused_sec: int = Field(ge=0, le=4 * 3600)
+    distractions: int = Field(ge=0, le=500)
+    completed: bool = False
+
+
+class QuestionReportRequest(BaseModel):
+    question_id: str = Field(max_length=60)
+    reason: str = Field(min_length=1, max_length=300)
+
+
+class QuestionReportDto(BaseModel):
+    question_id: str
+    question: str
+    reason: str
+    user_name: str
     created_at: str
 
 
@@ -393,7 +460,8 @@ class ResumeInfoDto(BaseModel):
 
 
 # ----------------------- Password reset by SMS (Pillar 24) -----------------------
-class PasswordResetRequest(BaseModel):
+class PhoneRequest(BaseModel):
+    """Asks for an SMS code, for a password reset or a registration."""
     phone_number: str
 
 

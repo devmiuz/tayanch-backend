@@ -24,7 +24,10 @@ from typing import List, Optional
 
 import sqlalchemy as sa
 
-from app.db.store import Application, InterviewRequest, LoginEvent, PasswordReset, Resume, Storage, User, seed_initial
+from app.db.store import (
+    Application, AuditEntry, FraudEvent, InterviewRequest, LoginEvent, PasswordReset, QuestionReport, ReadingSession, Resume,
+    Storage, Submission, User, seed_admin, seed_initial,
+)
 from app.security import field_crypto as fc
 
 _metadata = sa.MetaData()
@@ -51,6 +54,8 @@ users_t = sa.Table(
     sa.Column("completed_content", sa.JSON, default=list),
     sa.Column("active_sid", sa.String, nullable=True),
     sa.Column("refresh_jti", sa.String, nullable=True),
+    sa.Column("arena_wins", sa.Integer, nullable=False, default=0, server_default="0"),
+    sa.Column("blocked", sa.Boolean, nullable=False, default=False, server_default=sa.false()),
 )
 
 requests_t = sa.Table(
@@ -96,6 +101,13 @@ majors_t = sa.Table(
     sa.Column("name", sa.String, nullable=False),
 )
 
+ai_documents_t = sa.Table(
+    "ai_documents", _metadata,
+    sa.Column("key", sa.String(80), primary_key=True),       # roadmap:… | topic:… | interests:… | interest:…
+    sa.Column("data", sa.JSON, nullable=False),
+    sa.Column("created_at", sa.DateTime(timezone=True), nullable=False),
+)
+
 login_events_t = sa.Table(
     "login_events", _metadata,
     sa.Column("id", sa.String, primary_key=True),
@@ -103,9 +115,74 @@ login_events_t = sa.Table(
     sa.Column("phone_index", sa.String(64), nullable=False, index=True),
     sa.Column("ip", sa.String(45), nullable=False),          # fits IPv6
     sa.Column("user_agent", sa.String(200), default=""),
-    sa.Column("channel", sa.String(10), nullable=False),     # app | portal | reset
+    sa.Column("channel", sa.String(10), nullable=False),     # app | portal | register | reset
     sa.Column("success", sa.Boolean, nullable=False),
     sa.Column("reason", sa.String(40), default=""),
+    sa.Column("device_id", sa.String(64), nullable=False, default="", server_default=""),
+    sa.Column("created_at", sa.DateTime(timezone=True), nullable=False, index=True),
+)
+
+fraud_events_t = sa.Table(
+    "fraud_events", _metadata,
+    sa.Column("id", sa.String, primary_key=True),
+    sa.Column("rule", sa.String(20), nullable=False),
+    sa.Column("score", sa.Integer, nullable=False),
+    sa.Column("detail", sa.String(400), nullable=False),
+    sa.Column("subject", sa.String(120), nullable=False, index=True),
+    sa.Column("user_id", sa.String, sa.ForeignKey("users.id", ondelete="CASCADE"), nullable=True, index=True),
+    sa.Column("ip", sa.String(45), nullable=False, default=""),
+    sa.Column("device_id", sa.String(64), nullable=False, default=""),
+    sa.Column("device_name", sa.String(200), nullable=False, default=""),
+    sa.Column("owner_answer", sa.String(10), nullable=False, default=""),
+    sa.Column("status", sa.String(10), nullable=False, default="NEW"),
+    sa.Column("reviewed_by", sa.String, nullable=True),
+    sa.Column("created_at", sa.DateTime(timezone=True), nullable=False, index=True),
+)
+
+question_reports_t = sa.Table(
+    "question_reports", _metadata,
+    sa.Column("user_id", sa.String, sa.ForeignKey("users.id", ondelete="CASCADE"), primary_key=True),
+    sa.Column("question_id", sa.String(60), primary_key=True),
+    sa.Column("reason", sa.String(300), nullable=False),
+    sa.Column("created_at", sa.DateTime(timezone=True), nullable=False),
+)
+
+submissions_t = sa.Table(
+    "submissions", _metadata,
+    sa.Column("user_id", sa.String, sa.ForeignKey("users.id", ondelete="CASCADE"), primary_key=True),
+    sa.Column("level_id", sa.String(40), primary_key=True),
+    sa.Column("github_url", sa.String(200), nullable=False),
+    sa.Column("repo", sa.String(150), nullable=False, index=True),       # owner/name, lower case
+    sa.Column("state", sa.String(10), nullable=False),
+    sa.Column("submitted_at", sa.DateTime(timezone=True), nullable=False),
+    sa.Column("checked", sa.Boolean, nullable=False, default=False, server_default=sa.false()),
+    sa.Column("root_id", sa.BigInteger, nullable=True),                  # GitHub id, same for all forks
+    sa.Column("forked_from", sa.String(150), nullable=False, default="", server_default=""),
+    sa.Column("files", sa.JSON, nullable=False, default=list, server_default="[]"),     # git hashes
+)
+
+reading_sessions_t = sa.Table(
+    "reading_sessions", _metadata,
+    sa.Column("id", sa.String, primary_key=True),
+    sa.Column("user_id", sa.String, sa.ForeignKey("users.id", ondelete="CASCADE"), nullable=False, index=True),
+    sa.Column("content_id", sa.String(60), nullable=False),
+    sa.Column("focused_sec", sa.Integer, nullable=False),
+    sa.Column("distractions", sa.Integer, nullable=False),
+    sa.Column("completed", sa.Boolean, nullable=False),
+    sa.Column("created_at", sa.DateTime(timezone=True), nullable=False),
+)
+
+# No foreign keys: the record of a decision outlives the account it is about.
+audit_log_t = sa.Table(
+    "audit_log", _metadata,
+    sa.Column("id", sa.String, primary_key=True),
+    sa.Column("actor_id", sa.String, nullable=False, index=True),
+    sa.Column("action", sa.String(30), nullable=False),
+    sa.Column("target", sa.String(60), nullable=False),
+    sa.Column("subject_id", sa.String, nullable=True, index=True),
+    sa.Column("old", sa.String(120), nullable=False),
+    sa.Column("new", sa.String(120), nullable=False),
+    sa.Column("ip", sa.String(45), nullable=False),
     sa.Column("created_at", sa.DateTime(timezone=True), nullable=False, index=True),
 )
 
@@ -140,6 +217,22 @@ resumes_t = sa.Table(
     sa.Column("blob", sa.LargeBinary, nullable=False),       # AES-256-GCM ciphertext
     sa.Column("uploaded_at", sa.DateTime(timezone=True), nullable=False),
 )
+
+
+# Columns added after a table was first released: create_all does not alter tables.
+_ADDED = ((users_t, "blocked", "BOOLEAN NOT NULL DEFAULT FALSE"),
+          (users_t, "arena_wins", "INTEGER NOT NULL DEFAULT 0"),
+          (login_events_t, "device_id", "VARCHAR(64) NOT NULL DEFAULT ''"),
+          (submissions_t, "checked", "BOOLEAN NOT NULL DEFAULT FALSE"),
+          (submissions_t, "root_id", "BIGINT"),
+          (submissions_t, "forked_from", "VARCHAR(150) NOT NULL DEFAULT ''"),
+          (submissions_t, "files", "JSON NOT NULL DEFAULT '[]'"))
+
+
+def _aware(row) -> dict:
+    """SQLite drops the time zone; everything is stored in UTC."""
+    return {k: v.replace(tzinfo=timezone.utc) if isinstance(v, datetime) and v.tzinfo is None else v
+            for k, v in dict(row).items()}
 
 
 def _normalize(url: str) -> str:
@@ -178,7 +271,8 @@ def _row_to_user(r) -> User:
         interest_ids=list(r["interest_ids"] or []), expected_salary=int(salary or 0),
         current_xp=r["current_xp"] or 0, interview_score=r["interview_score"] or 0,
         completed_content=set(r["completed_content"] or []),
-        active_sid=r["active_sid"], refresh_jti=r["refresh_jti"],
+        active_sid=r["active_sid"], refresh_jti=r["refresh_jti"], blocked=bool(r["blocked"]),
+        arena_wins=r["arena_wins"],
     )
 
 
@@ -213,7 +307,26 @@ class PostgresStorage(Storage):
                 c.execute(sa.text("CREATE EXTENSION IF NOT EXISTS pgcrypto"))
         self._migrate_plain_pii()
         _metadata.create_all(self.engine)
+        self._add_columns()
         seed_initial(self)
+        seed_admin(self)
+
+    def _add_columns(self) -> None:
+        insp = sa.inspect(self.engine)
+        for table, name, ddl in _ADDED:
+            if name not in {c["name"] for c in insp.get_columns(table.name)}:
+                with self.engine.begin() as c:
+                    c.execute(sa.text(f"ALTER TABLE {table.name} ADD COLUMN {name} {ddl}"))
+
+    def _rows(self, query, entity):
+        with self.engine.connect() as c:
+            return [entity(**_aware(r)) for r in c.execute(query).mappings().all()]
+
+    def _upsert(self, table, key: tuple, values: dict) -> None:
+        match = sa.and_(*(table.c[k] == values[k] for k in key))
+        with self.engine.begin() as c:
+            if c.execute(sa.update(table).where(match).values(**values)).rowcount == 0:
+                c.execute(sa.insert(table).values(**values))
 
     # ---- layer 2 (pgcrypto) helpers ----------------------------------------
     def _enc(self, layer1: Optional[str]):
@@ -303,6 +416,11 @@ class PostgresStorage(Storage):
             c.execute(sa.update(users_t).where(users_t.c.id == user.id)
                       .values(**_user_values(user, self._enc, exclude_id=True)))
 
+    def end_session(self, user_id, sid):
+        with self.engine.begin() as c:
+            c.execute(sa.update(users_t).where(users_t.c.id == user_id, users_t.c.active_sid == sid)
+                      .values(active_sid=None, refresh_jti=None))
+
     # quiz attempts
     @staticmethod
     def _attempt(user_id, question_id):
@@ -335,6 +453,76 @@ class PostgresStorage(Storage):
                       .values(current_xp=sa.func.coalesce(users_t.c.current_xp, 0) + xp))
             return c.execute(sa.select(users_t.c.current_xp).where(users_t.c.id == user_id)).scalar_one()
 
+    def xp_by_question(self, user_id):
+        t = quiz_attempts_t.c
+        with self.engine.connect() as c:
+            return dict(c.execute(sa.select(t.question_id, t.xp)
+                                  .where(t.user_id == user_id, t.answered_at.is_not(None))).tuples().all())
+
+    def add_arena_win(self, user_id):
+        with self.engine.begin() as c:
+            c.execute(sa.update(users_t).where(users_t.c.id == user_id).values(arena_wins=users_t.c.arena_wins + 1))
+
+    @staticmethod
+    def _ranked_users(major):
+        u = users_t.c
+        rules = [u.role == "CANDIDATE", u.onboarded.is_(True), u.blocked.is_(False)]
+        return rules if major is None else [*rules, u.major == major]
+
+    def top_candidates(self, major, limit, without):
+        u = users_t.c
+        with self.engine.connect() as c:
+            rows = c.execute(sa.select(u.full_name, u.current_xp)
+                             .where(*self._ranked_users(major), u.id != without)
+                             .order_by(u.current_xp.desc(), u.full_name).limit(limit)).all()
+        return [(name, xp) for name, xp in rows]
+
+    def candidates_above(self, xp, major=None):
+        with self.engine.connect() as c:
+            return c.execute(sa.select(sa.func.count()).select_from(users_t)
+                             .where(*self._ranked_users(major), users_t.c.current_xp > xp)).scalar_one()
+
+    def answer_times(self, user_id, limit):
+        t = quiz_attempts_t.c
+        with self.engine.connect() as c:
+            rows = c.execute(sa.select(t.started_at, t.answered_at, t.xp)
+                             .where(t.user_id == user_id, t.answered_at.is_not(None))
+                             .order_by(t.answered_at.desc()).limit(limit)).all()
+        return [((done - start).total_seconds(), xp) for start, done, xp in rows]
+
+    def xp_since(self, user_id, since):
+        t = quiz_attempts_t.c
+        with self.engine.connect() as c:
+            return int(c.execute(sa.select(sa.func.coalesce(sa.func.sum(t.xp), 0))
+                                 .where(t.user_id == user_id, t.answered_at >= since)).scalar_one())
+
+    # reading sessions
+    def add_reading(self, session):
+        with self.engine.begin() as c:
+            c.execute(sa.insert(reading_sessions_t).values(**vars(session)))
+
+    def readings_since(self, user_id, since):
+        t = reading_sessions_t.c
+        return self._rows(sa.select(reading_sessions_t).where(t.user_id == user_id, t.created_at >= since),
+                          ReadingSession)
+
+    # reports and submissions
+    def put_report(self, report):
+        self._upsert(question_reports_t, ("user_id", "question_id"), vars(report))
+
+    def list_reports(self, limit=200):
+        return self._rows(sa.select(question_reports_t)
+                          .order_by(question_reports_t.c.created_at.desc()).limit(limit), QuestionReport)
+
+    def put_submission(self, submission):
+        self._upsert(submissions_t, ("user_id", "level_id"), vars(submission))
+
+    def submissions_of(self, user_id):
+        return self._rows(sa.select(submissions_t).where(submissions_t.c.user_id == user_id), Submission)
+
+    def all_submissions(self):
+        return self._rows(sa.select(submissions_t), Submission)
+
     # majors
     def add_major(self, name):
         m = {"id": f"m-{uuid.uuid4().hex[:6]}", "name": name}
@@ -346,6 +534,18 @@ class PostgresStorage(Storage):
         with self.engine.connect() as c:
             rows = c.execute(sa.select(majors_t)).mappings().all()
         return [{"id": r["id"], "name": r["name"]} for r in rows]
+
+    # AI-made documents
+    def get_ai_doc(self, key):
+        with self.engine.connect() as c:
+            return c.execute(sa.select(ai_documents_t.c.data).where(ai_documents_t.c.key == key)).scalar_one_or_none()
+
+    def put_ai_doc(self, key, data):
+        try:
+            with self.engine.begin() as c:
+                c.execute(sa.insert(ai_documents_t).values(key=key, data=data, created_at=datetime.now(timezone.utc)))
+        except sa.exc.IntegrityError:
+            pass    # already stored: the first version stays
 
     # interview requests
     def add_request(self, req):
@@ -433,13 +633,21 @@ class PostgresStorage(Storage):
         with self.engine.begin() as c:
             c.execute(sa.update(applications_t).where(applications_t.c.id == application_id).values(status=status))
 
+    # change log
+    def add_audit(self, entry):
+        with self.engine.begin() as c:
+            c.execute(sa.insert(audit_log_t).values(**vars(entry)))
+
+    def audit_log(self, limit=200):
+        return self._rows(sa.select(audit_log_t).order_by(audit_log_t.c.created_at.desc()).limit(limit), AuditEntry)
+
     # login audit log
     def add_login_event(self, e):
         with self.engine.begin() as c:
             c.execute(sa.insert(login_events_t).values(
                 id=e.id, user_id=e.user_id, phone_index=e.phone_index, ip=e.ip,
                 user_agent=e.user_agent, channel=e.channel, success=e.success,
-                reason=e.reason, created_at=e.created_at))
+                reason=e.reason, device_id=e.device_id, created_at=e.created_at))
 
     def login_events_for(self, user_id, limit=10):
         with self.engine.connect() as c:
@@ -452,9 +660,35 @@ class PostgresStorage(Storage):
             n = c.execute(sa.select(sa.func.count()).select_from(login_events_t).where(sa.and_(
                 login_events_t.c.phone_index == phone_index,
                 login_events_t.c.success.is_(False),
-                login_events_t.c.channel != "reset",
+                login_events_t.c.channel.in_(("app", "portal")),
                 login_events_t.c.created_at >= since))).scalar()
         return int(n or 0)
+
+    def login_events(self, since, **where):
+        return self._rows(sa.select(login_events_t).where(
+            login_events_t.c.created_at >= since, *(login_events_t.c[k] == v for k, v in where.items())), LoginEvent)
+
+    # fraud events
+    def add_fraud_event(self, event):
+        with self.engine.begin() as c:
+            c.execute(sa.insert(fraud_events_t).values(**vars(event)))
+
+    def get_fraud_event(self, event_id):
+        return next(iter(self._rows(sa.select(fraud_events_t).where(fraud_events_t.c.id == event_id), FraudEvent)), None)
+
+    def save_fraud_event(self, event):
+        with self.engine.begin() as c:
+            c.execute(sa.update(fraud_events_t).where(fraud_events_t.c.id == event.id).values(**vars(event)))
+
+    def fraud_events(self, since, **where):
+        return self._rows(sa.select(fraud_events_t).where(
+            fraud_events_t.c.created_at >= since, *(fraud_events_t.c[k] == v for k, v in where.items()))
+            .order_by(fraud_events_t.c.created_at.desc()), FraudEvent)
+
+    def set_blocked(self, user_id, blocked):
+        ended = {"active_sid": None, "refresh_jti": None} if blocked else {}
+        with self.engine.begin() as c:
+            c.execute(sa.update(users_t).where(users_t.c.id == user_id).values(blocked=blocked, **ended))
 
     # resumes
     def put_resume(self, r):

@@ -13,11 +13,12 @@ from __future__ import annotations
 import hashlib
 import uuid
 
-from fastapi import APIRouter, Depends, File, HTTPException, UploadFile, status
+from fastapi import APIRouter, Depends, File, HTTPException, Request, UploadFile, status
 from fastapi.responses import Response
 
 from app.db.store import Application, User, store
 from app.models.schemas import ApplicationDto, SimpleStatusResponse, VacancyDto, VacancyUpsertRequest
+from app.security import audit
 from app.security.deps import require_interviewer
 from app.security.field_crypto import decrypt_file
 from app.security.images import sanitize_image
@@ -97,8 +98,9 @@ async def upload_logo(vacancy_id: str, file: UploadFile = File(...),
 
 
 @router.delete("/{vacancy_id}", response_model=SimpleStatusResponse)
-def delete(vacancy_id: str, user: User = Depends(require_interviewer)) -> SimpleStatusResponse:
-    _own_vacancy(vacancy_id, user)
+def delete(vacancy_id: str, request: Request, user: User = Depends(require_interviewer)) -> SimpleStatusResponse:
+    vacancy = _own_vacancy(vacancy_id, user)
+    audit.record_change(request, user, "VACANCY_DELETED", vacancy_id, None, vacancy["title"], "")
     store.delete_vacancy(vacancy_id)                  # its applications go with it (ON DELETE CASCADE)
     return SimpleStatusResponse(status="DELETED", message="Vakansiya o'chirildi")
 
@@ -110,6 +112,12 @@ def _own_application(application_id: str, user: User) -> Application:
         raise HTTPException(status.HTTP_404_NOT_FOUND, "Ariza topilmadi")
     _own_vacancy(application.vacancy_id, user)
     return application
+
+
+def _decide(application_id: str, verdict: str, request: Request, user: User) -> None:
+    a = _own_application(application_id, user)
+    audit.record_change(request, user, "APPLICATION_STATUS", a.id, a.candidate_id, a.status, verdict)
+    store.set_application_status(a.id, verdict)
 
 
 @applications.get("", response_model=list[ApplicationDto])
@@ -129,16 +137,16 @@ def list_applications(user: User = Depends(require_interviewer)) -> list[Applica
 
 
 @applications.post("/{application_id}/accept", response_model=SimpleStatusResponse)
-def accept_application(application_id: str, user: User = Depends(require_interviewer)) -> SimpleStatusResponse:
-    _own_application(application_id, user)
-    store.set_application_status(application_id, "ACCEPTED")
+def accept_application(application_id: str, request: Request,
+                       user: User = Depends(require_interviewer)) -> SimpleStatusResponse:
+    _decide(application_id, "ACCEPTED", request, user)
     return SimpleStatusResponse(status="ACCEPTED", message="Ariza qabul qilindi")
 
 
 @applications.post("/{application_id}/reject", response_model=SimpleStatusResponse)
-def reject_application(application_id: str, user: User = Depends(require_interviewer)) -> SimpleStatusResponse:
-    _own_application(application_id, user)
-    store.set_application_status(application_id, "REJECTED")
+def reject_application(application_id: str, request: Request,
+                       user: User = Depends(require_interviewer)) -> SimpleStatusResponse:
+    _decide(application_id, "REJECTED", request, user)
     return SimpleStatusResponse(status="REJECTED", message="Ariza rad etildi")
 
 

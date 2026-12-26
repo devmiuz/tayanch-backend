@@ -15,8 +15,8 @@ from starlette.requests import Request
 
 from app.config import settings
 from app.routers import (
-    admin_vacancies, arena, auth, career, interviewer, onboarding, profile, quiz,
-    resume, roadmap, vacancies,
+    admin_fraud, admin_vacancies, arena, auth, career, interviewer, onboarding, profile, quiz,
+    resume, roadmap, security_alerts, vacancies,
 )
 from app.security.app_signature import AppSignatureMiddleware
 from app.security.rate_limit import RateLimitMiddleware
@@ -59,7 +59,7 @@ app.add_middleware(
 )
 
 for r in (auth, onboarding, profile, roadmap, quiz, career, arena, vacancies,
-          interviewer, admin_vacancies, resume):
+          interviewer, admin_vacancies, admin_fraud, resume, security_alerts):
     app.include_router(r.router)
 app.include_router(admin_vacancies.applications)
 
