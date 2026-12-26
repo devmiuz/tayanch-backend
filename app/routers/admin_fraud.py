@@ -23,6 +23,8 @@ ACTIONS = {
     "APPLICATION_STATUS": "Ariza holati",
     "VACANCY_DELETED": "Vakansiya o'chirildi",
     "ACCOUNT_BLOCK": "Hisobni bloklash",
+    "ACCOUNT_CLOSE": "Hisob egasi hisobini o'chirdi",
+    "ACCOUNT_ERASE": "O'chirilgan hisob ma'lumotlari yo'q qilindi",
     "TEST_BROKEN": "Sinov qoidasi buzildi",
     "TEST_QUIT": "Sinovdan chiqildi",
     "FRAUD_REVIEW": "Shubhali holat bo'yicha qaror",
@@ -111,6 +113,8 @@ def audit_log(_: User = Depends(require_admin)) -> list[AuditEntryDto]:
     people = {i: store.by_id(i) for i in {r.actor_id for r in rows} | {r.subject_id for r in rows if r.subject_id}}
 
     def name(user_id):
+        if user_id == audit.SYSTEM:
+            return "Tizim"
         return people[user_id].full_name if people.get(user_id) else "o'chirilgan hisob" if user_id else ""
 
     return [AuditEntryDto(id=r.id, action=ACTIONS.get(r.action, r.action), actor=name(r.actor_id),

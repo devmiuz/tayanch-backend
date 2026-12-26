@@ -25,7 +25,7 @@ from starlette.websockets import WebSocketState
 
 from app.db.store import User, store
 from app.models.schemas import SimpleStatusResponse
-from app.security import jwt_handler, ws_security
+from app.security import device_proof, fraud, jwt_handler, ws_security
 from app.security.deps import require_candidate
 from app.services import battle
 
@@ -68,6 +68,15 @@ async def battle_ws(ws: WebSocket) -> None:
     user = await run_in_threadpool(store.by_id, claims.get("sub", ""))
     if code := _refusal(ws, user, claims.get("sid")):
         await ws.close(code=code)
+        return
+    try:
+        owner = device_proof.is_owner(ws, claims)               # Pillar 26
+    except HTTPException:
+        await ws.close(code=4403)
+        return
+    if not owner:
+        await run_in_threadpool(fraud.token_stolen, user, ws)
+        await ws.close(code=4401)
         return
 
     await ws.accept()

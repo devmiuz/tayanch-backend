@@ -28,7 +28,12 @@ def new_session_id() -> str:
     return f"sess-{uuid.uuid4().hex}"
 
 
-def issue_access(user_id: str, role: str, session_id: str) -> str:
+def _bound(payload: dict, device_key: Optional[str]) -> dict:
+    """Ties the token to the key of the phone (Pillar 26)."""
+    return {**payload, "cnf": device_key} if device_key else payload
+
+
+def issue_access(user_id: str, role: str, session_id: str, device_key: Optional[str] = None) -> str:
     payload = {
         "sub": user_id,
         "role": role,
@@ -38,10 +43,10 @@ def issue_access(user_id: str, role: str, session_id: str) -> str:
         "iat": _now(),
         "exp": _now() + timedelta(minutes=settings.access_ttl_min),
     }
-    return jwt.encode(payload, settings.jwt_secret, algorithm=settings.jwt_algorithm)
+    return jwt.encode(_bound(payload, device_key), settings.jwt_secret, algorithm=settings.jwt_algorithm)
 
 
-def issue_refresh(user_id: str, session_id: str) -> tuple[str, str]:
+def issue_refresh(user_id: str, session_id: str, device_key: Optional[str] = None) -> tuple[str, str]:
     """Returns (token, jti). The jti is tracked server-side for rotation."""
     jti = uuid.uuid4().hex
     payload = {
@@ -52,7 +57,7 @@ def issue_refresh(user_id: str, session_id: str) -> tuple[str, str]:
         "iat": _now(),
         "exp": _now() + timedelta(days=settings.refresh_ttl_days),
     }
-    token = jwt.encode(payload, settings.jwt_secret, algorithm=settings.jwt_algorithm)
+    token = jwt.encode(_bound(payload, device_key), settings.jwt_secret, algorithm=settings.jwt_algorithm)
     return token, jti
 
 

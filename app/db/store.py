@@ -65,6 +65,9 @@ class User:
     refresh_jti: Optional[str] = None  # current valid refresh token id (rotation)
     arena_wins: int = 0                # changed only by Storage.add_arena_win
     blocked: bool = False              # changed only by Storage.set_blocked, never by save_user
+    block_reason: str = ""             # fraud.TOKEN_THEFT when the server did it; set with it
+    deleted_at: Optional[datetime] = None      # changed only by Storage.close_account
+    erased_at: Optional[datetime] = None       # changed only by Storage.erase_account
 
     @property
     def level(self) -> str:
@@ -130,7 +133,7 @@ class Resume:
 
 @dataclass
 class PasswordReset:
-    """Pending SMS code for one phone (keyed by blind index, never the number)."""
+    """Pending one-time code for one phone (keyed by blind index, never the number)."""
     phone_index: str
     window_start: datetime
     sends: int = 0
@@ -223,11 +226,33 @@ class Storage(ABC):
     @abstractmethod
     def add_user(self, user: User) -> None: ...
     @abstractmethod
-    def save_user(self, user: User) -> None: ...
+    def save_user(self, user: User) -> None:
+        """Never touches the session, the block or the deletion: a slow request that read
+        the user earlier would otherwise bring an ended session back to life."""
 
+    # The session: the only live tokens are the ones that name this sid and jti
     @abstractmethod
-    def end_session(self, user_id: str, sid: str) -> None:
-        """Sign-out. Does nothing when the user has signed in again since."""
+    def open_session(self, user_id: str, sid: str, jti: str) -> None:
+        """Ends the previous session, if any."""
+    @abstractmethod
+    def rotate_refresh(self, user_id: str, sid: str, old_jti: str, new_jti: str) -> bool:
+        """False when the session has ended or the old token was used up meanwhile."""
+    @abstractmethod
+    def end_session(self, user_id: str, sid: Optional[str] = None) -> None:
+        """Without a `sid` any session is ended; with one, nothing happens when the user
+        has signed in again since."""
+
+    # Closing an account (soft delete), then erasing its personal data
+    @abstractmethod
+    def close_account(self, user_id: str, now: datetime) -> bool:
+        """Marks the row as deleted, ends the session and frees the phone number. From then
+        on no other method returns the user or what belongs to them. False when it was
+        closed already."""
+    @abstractmethod
+    def accounts_to_erase(self, closed_before: datetime) -> List[str]: ...
+    @abstractmethod
+    def erase_account(self, user_id: str, now: datetime) -> None:
+        """Destroys the personal data of a closed account. The row itself stays, empty."""
 
     def create_candidate(self, phone: str, full_name: str, age: int, password_hash: str) -> User:
         user = User(id=str(uuid.uuid4()), phone=phone, full_name=full_name,
@@ -403,13 +428,13 @@ class Storage(ABC):
     def fraud_events(self, since: datetime, **where) -> List[FraudEvent]:
         """Newest first; `where` as in login_events."""
     @abstractmethod
-    def set_blocked(self, user_id: str, blocked: bool) -> None:
+    def set_blocked(self, user_id: str, blocked: bool, reason: str = "") -> None:
         """Blocking also ends the user's session."""
 
     def recent_failures(self, phone_index: str, minutes: int) -> int:
         return self.failed_logins_since(phone_index, datetime.now(timezone.utc) - timedelta(minutes=minutes))
 
-    # SMS one-time codes
+    # One-time codes
     @abstractmethod
     def get_reset(self, phone_index: str) -> Optional[PasswordReset]: ...
     @abstractmethod
@@ -481,6 +506,12 @@ def seed_admin(storage: Storage) -> None:
                           password_hash=hash_password(password), role="ADMIN", onboarded=True))
 
 
+def without_name(detail: str, name: str, repo: str) -> str:
+    """A copied project is reported with the name of its first author, in an event that
+    belongs to somebody else and stays after that author's data is erased."""
+    return detail.replace(f"{name} avval topshirgan {repo}", f"o'chirilgan hisob avval topshirgan {repo}")
+
+
 # --------------------------- in-memory backend -------------------------------
 class InMemoryStorage(Storage):
     def __init__(self) -> None:
@@ -511,22 +542,80 @@ class InMemoryStorage(Storage):
         return self._users.get(uid) if uid else None
 
     def by_id(self, user_id):
-        return self._users.get(user_id)
+        user = self._users.get(user_id)
+        return user if user is not None and user.deleted_at is None else None
 
     def add_user(self, user):
         with self._lock:
             self._users[user.id] = user
             self._phone_index[user.phone] = user.id
 
-    def save_user(self, user):  # live object already in the map; keep idempotent
-        self._users[user.id] = user
-        self._phone_index[user.phone] = user.id
+    def save_user(self, user):  # the object in the map is the live one, so there is nothing to do
+        pass
 
-    def end_session(self, user_id, sid):
+    def open_session(self, user_id, sid, jti):
+        with self._lock:
+            user = self.by_id(user_id)
+            if user is not None and not user.blocked:
+                user.active_sid, user.refresh_jti = sid, jti
+
+    def rotate_refresh(self, user_id, sid, old_jti, new_jti):
+        with self._lock:
+            user = self.by_id(user_id)
+            if user is None or (user.active_sid, user.refresh_jti) != (sid, old_jti):
+                return False
+            user.refresh_jti = new_jti
+            return True
+
+    def end_session(self, user_id, sid=None):
         with self._lock:
             user = self._users.get(user_id)
-            if user is not None and user.active_sid == sid:
+            if user is not None and sid in (None, user.active_sid):
                 user.active_sid = user.refresh_jti = None
+
+    def _closed(self, user_id):
+        return self.by_id(user_id) is None
+
+    def close_account(self, user_id, now):
+        with self._lock:
+            user = self.by_id(user_id)
+            if user is None:
+                return False
+            user.deleted_at = now
+            user.active_sid = user.refresh_jti = None
+            self._phone_index.pop(user.phone, None)
+            return True
+
+    def accounts_to_erase(self, closed_before):
+        return [u.id for u in list(self._users.values())
+                if u.deleted_at is not None and u.erased_at is None and u.deleted_at < closed_before]
+
+    def erase_account(self, user_id, now):
+        with self._lock:
+            old = self._users[user_id]
+            if old.deleted_at is None:
+                return
+            for event in self._fraud.values():
+                for s in self._submissions.values():
+                    if s.user_id == user_id:
+                        event.detail = without_name(event.detail, old.full_name, s.repo)
+            for table in (self._started, self._answered, self._reports, self._submissions):
+                for key in [k for k in table if k[0] == user_id]:
+                    del table[key]
+            for table, owner in ((self._requests, "candidate_id"), (self._applications, "candidate_id"),
+                                 (self._fraud, "user_id")):
+                for key in [k for k, row in table.items() if getattr(row, owner) == user_id]:
+                    del table[key]
+            self._resumes.pop(user_id, None)
+            self._readings = [r for r in self._readings if r.user_id != user_id]
+            numbers = {e.phone_index for e in self._logins if e.user_id == user_id}
+            self._logins = [e for e in self._logins if e.user_id != user_id
+                            and not (e.user_id is None and e.phone_index in numbers)]
+            for entry in self._audit:
+                if entry.actor_id == user_id:
+                    entry.ip = ""
+            self._users[user_id] = User(id=user_id, phone="", full_name="", password_hash="", role=old.role,
+                                        deleted_at=old.deleted_at, erased_at=now)
 
     def start_question(self, user_id, question_id, now):
         key = (user_id, question_id)
@@ -581,7 +670,7 @@ class InMemoryStorage(Storage):
 
     def _ranked_users(self, major):
         return [u for u in list(self._users.values()) if u.role == "CANDIDATE" and u.onboarded
-                and not u.blocked and major in (None, u.major)]
+                and not u.blocked and u.deleted_at is None and major in (None, u.major)]
 
     def top_candidates(self, major, limit, without):
         best = sorted((u for u in self._ranked_users(major) if u.id != without),
@@ -609,7 +698,8 @@ class InMemoryStorage(Storage):
         self._reports[(report.user_id, report.question_id)] = report
 
     def list_reports(self, limit=200):
-        return sorted(self._reports.values(), key=lambda r: r.created_at, reverse=True)[:limit]
+        rows = [r for r in list(self._reports.values()) if not self._closed(r.user_id)]
+        return sorted(rows, key=lambda r: r.created_at, reverse=True)[:limit]
 
     def put_submission(self, submission):
         self._submissions[(submission.user_id, submission.level_id)] = submission
@@ -618,7 +708,7 @@ class InMemoryStorage(Storage):
         return [s for s in list(self._submissions.values()) if s.user_id == user_id]
 
     def all_submissions(self):
-        return list(self._submissions.values())
+        return [s for s in list(self._submissions.values()) if not self._closed(s.user_id)]
 
     def add_major(self, name):
         m = {"id": f"m-{uuid.uuid4().hex[:6]}", "name": name}
@@ -639,10 +729,11 @@ class InMemoryStorage(Storage):
             self._requests[req.request_id] = req
 
     def get_request(self, request_id):
-        return self._requests.get(request_id)
+        req = self._requests.get(request_id)
+        return None if req is None or self._closed(req.candidate_id) else req
 
     def list_requests(self):
-        return list(self._requests.values())
+        return [r for r in list(self._requests.values()) if not self._closed(r.candidate_id)]
 
     def save_request(self, req):
         self._requests[req.request_id] = req
@@ -678,10 +769,12 @@ class InMemoryStorage(Storage):
             return True
 
     def get_application(self, application_id):
-        return self._applications.get(application_id)
+        a = self._applications.get(application_id)
+        return None if a is None or self._closed(a.candidate_id) else a
 
     def list_applications(self, candidate_id=None):
-        rows = [a for a in self._applications.values() if candidate_id in (None, a.candidate_id)]
+        rows = [a for a in list(self._applications.values())
+                if candidate_id in (None, a.candidate_id) and not self._closed(a.candidate_id)]
         return sorted(rows, key=lambda a: a.applied_at, reverse=True)
 
     def set_application_status(self, application_id, status):
@@ -724,9 +817,11 @@ class InMemoryStorage(Storage):
                 if e.created_at >= since and all(getattr(e, k) == v for k, v in where.items())]
         return sorted(rows, key=lambda e: e.created_at, reverse=True)
 
-    def set_blocked(self, user_id, blocked):
-        user = self._users[user_id]
-        user.blocked = blocked
+    def set_blocked(self, user_id, blocked, reason=""):
+        user = self.by_id(user_id)
+        if user is None:                       # closed meanwhile
+            return
+        user.blocked, user.block_reason = blocked, reason
         if blocked:
             user.active_sid = user.refresh_jti = None
 

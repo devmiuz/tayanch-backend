@@ -18,15 +18,21 @@ import re
 from typing import Optional
 
 from fastapi import HTTPException, status
-from starlette.requests import Request
+from starlette.requests import HTTPConnection, Request
 
 from app.config import settings
 from app.db.store import AuditEntry, LoginEvent, User, store
 from app.security.field_crypto import phone_index
 from app.security.sanitizer import sanitize_text
 
+SYSTEM = "system"                  # actor of what the server decides by itself
 
-def client_ip(request: Request) -> str:
+
+def user_agent(request: HTTPConnection) -> str:
+    return sanitize_text(request.headers.get("user-agent", ""), max_len=200)
+
+
+def client_ip(request: HTTPConnection) -> str:
     if settings.trust_proxy_headers:
         fwd = request.headers.get("x-forwarded-for", "")
         if fwd:
@@ -35,7 +41,7 @@ def client_ip(request: Request) -> str:
     return (request.client.host if request.client else "unknown")[:45]
 
 
-def device_id(request: Request) -> str:
+def device_id(request: HTTPConnection) -> str:
     """The app sends a random-looking id of its installation. A client without one is
     told apart by its user agent, which is coarser but never empty."""
     sent = request.headers.get("x-device-id", "")
@@ -61,7 +67,7 @@ def record_login(request: Request, phone: str, success: bool, channel: str,
         success=success,
         user_id=user_id,
         channel=channel,
-        user_agent=sanitize_text(request.headers.get("user-agent", ""), max_len=200),
+        user_agent=user_agent(request),
         reason=reason,
         device_id=device_id(request),
     )
@@ -69,10 +75,11 @@ def record_login(request: Request, phone: str, success: bool, channel: str,
     return event
 
 
-def record_change(request: Request, actor: User, action: str, target: str, subject_id: Optional[str],
+def record_change(request: HTTPConnection, actor: Optional[User], action: str, target: str, subject_id: Optional[str],
                   old: object, new: object) -> None:
-    """Writes down who changed a score, a status or an account. Nothing changed, nothing written."""
+    """Writes down who changed a score, a status or an account; without
+    an actor it was the server itself. Nothing changed, nothing written."""
     if old != new:
-        store.add_audit(AuditEntry(actor_id=actor.id, action=action, target=target, subject_id=subject_id,
+        store.add_audit(AuditEntry(actor_id=actor.id if actor else SYSTEM, action=action, target=target, subject_id=subject_id,
                                    old="" if old is None else str(old)[:120], new=str(new)[:120],
                                    ip=client_ip(request)))

@@ -19,6 +19,11 @@ class Settings(BaseSettings):
     require_app_signature: bool = False
     app_hmac_secret: str = "shared-secret-baked-into-the-apk-ndk"
 
+    # Pillar 27 — SHA-256 of the certificate the release APK is signed with; several are
+    # separated by commas. Set: only the original app on an unmodified phone may sign in.
+    app_cert_sha256: str = ""
+    app_package: str = "uz.tayanch.app"
+
     # Pillar 18 — token-bucket rate limiting / anti-DDoS
     rate_capacity: int = 60          # burst size
     rate_refill_per_sec: float = 1.0  # sustained requests/sec per client
@@ -43,16 +48,14 @@ class Settings(BaseSettings):
     admin_phone: str = ""
     admin_password: str = ""
 
-    # Pillar 24 — SMS one-time codes (password reset, registration)
+    # Pillar 24 — one-time codes (password reset, registration)
     otp_ttl_min: int = 5              # code lifetime
     otp_max_attempts: int = 5         # guesses per code
     otp_max_sends: int = 3            # codes per number...
     otp_send_window_min: int = 15     # ...per this many minutes
     otp_max_sends_per_ip: int = 20    # same window; a campus Wi-Fi shares one address
-    sms_provider: str = "console"     # console | eskiz
-    eskiz_email: str = ""
-    eskiz_password: str = ""
-    eskiz_from: str = "4546"
+    code_provider: str = "console"    # console | telegram
+    telegram_gateway_token: str = ""
 
     # Resume upload (PDF, stored AES-256-GCM encrypted)
     resume_max_bytes: int = 5 * 1024 * 1024

@@ -16,7 +16,8 @@ TAYANCH_DB_KEY=$(openssl rand -base64 32)
 TAYANCH_JWT_SECRET=$(openssl rand -hex 64)
 TAYANCH_APP_HMAC_SECRET=$(openssl rand -hex 32)
 TAYANCH_REQUIRE_APP_SIGNATURE=false
-TAYANCH_SMS_PROVIDER=console
+TAYANCH_CODE_PROVIDER=console
+TAYANCH_TELEGRAM_GATEWAY_TOKEN=
 TAYANCH_ADMIN_ORIGIN=http://localhost:5173
 EOF
 echo ".env created. Back it up: losing the keys makes encrypted data unreadable."

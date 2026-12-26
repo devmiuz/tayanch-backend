@@ -1,14 +1,14 @@
-"""Pillar 24 — one-time SMS codes: password reset and phone check at registration.
+"""Pillar 24 — one-time codes: password reset and phone check at registration.
 
 A code is bound to its purpose, so one sent for registration cannot reset a password.
 Both share the record of the number and therefore its sending limit. For a reset:
 
   request : the server generates a 6-digit code with `secrets` (CSPRNG), stores
             only HMAC-SHA256(otp_key, phone_index:code) with a 5-minute expiry,
-            and sends the code by SMS. The answer is identical whether or not
+            and sends the code through Telegram. The answer is identical whether or not
             the number is registered, so the endpoint cannot be used to find out
             who has an account (no user enumeration). At most `otp_max_sends`
-            codes per number per `otp_send_window_min` minutes (SMS flooding /
+            codes per number per `otp_send_window_min` minutes (flooding /
             cost abuse defence).
   confirm : at most `otp_max_attempts` guesses per code, after which the code is
             destroyed; the comparison is constant-time. On success the new
@@ -57,7 +57,7 @@ def may_send(rec: "PasswordReset | None") -> bool:
 
 
 def issue(rec: "PasswordReset | None", phone: str, purpose: str, usable: bool) -> tuple[PasswordReset, str]:
-    """Return the updated record and the plaintext code (only for SMS sending). An
+    """Return the updated record and the plaintext code (only for sending). An
     unusable code is counted but never accepted."""
     now = _now()
     if rec is None or now - _aware(rec.window_start) > timedelta(minutes=settings.otp_send_window_min):

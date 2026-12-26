@@ -18,7 +18,7 @@ from app.models.schemas import (
 )
 from app.security import audit, fraud, jwt_handler
 from app.security.field_crypto import decrypt_file
-from app.security.deps import BLOCKED, require_interviewer
+from app.security.deps import blocked_message, require_interviewer
 from app.security.passwords import verify_password
 from app.security.sanitizer import sanitize_text
 from app.services import agora
@@ -52,14 +52,12 @@ def login(req: InterviewerLoginRequest, request: Request) -> AuthResponse:
             audit.record_login(request, phone, False, "portal", user.id if user else None, "bad_credentials"))
         raise HTTPException(status.HTTP_401_UNAUTHORIZED, "Telefon yoki parol noto'g'ri")
     if user.blocked:
-        raise HTTPException(status.HTTP_403_FORBIDDEN, BLOCKED)
+        raise HTTPException(status.HTTP_403_FORBIDDEN, blocked_message(user))
     audit.record_login(request, phone, True, "portal", user.id)
     sid = jwt_handler.new_session_id()
-    user.active_sid = sid                      # single-session for the portal too
     access = jwt_handler.issue_access(user.id, user.role, sid)
     refresh, jti = jwt_handler.issue_refresh(user.id, sid)
-    user.refresh_jti = jti
-    store.save_user(user)
+    store.open_session(user.id, sid, jti)      # single-session for the portal too
     return AuthResponse(access_token=access, refresh_token=refresh, session_id=sid, onboarded=True)
 
 

@@ -20,14 +20,16 @@ class RegisterRequest(BaseModel):
     full_name: str
     age: int
     password: str
-    code: str = Field(min_length=4, max_length=8)     # SMS code, proves the number is theirs
+    code: str = Field(min_length=4, max_length=8)     # one-time code, proves the number is theirs
     enc: Optional[str] = None
+    device_chain: Optional[List[str]] = Field(default=None, max_length=10)   # Pillars 26, 27: certificates of the phone's key
 
 
 class LoginRequest(BaseModel):
     phone_number: str
     password: str
     enc: Optional[str] = None
+    device_chain: Optional[List[str]] = Field(default=None, max_length=10)   # Pillars 26, 27: certificates of the phone's key
 
 
 class RefreshRequest(BaseModel):
@@ -46,6 +48,7 @@ class PublicKeyResponse(BaseModel):
     public_key: str
     key_id: str
     alg: str = "rsa-oaep-sha256"
+    challenge: str = ""                # Pillar 27: goes into the certificate of the phone's key
 
 
 # -------------------------- Onboarding (OnboardingDtos.kt) --------------------
@@ -429,6 +432,16 @@ class AuditEntryDto(BaseModel):
     created_at: str
 
 
+class AccountCloseRequest(BaseModel):
+    password: str = Field(max_length=2000)
+    enc: Optional[str] = None
+
+
+class AccountCloseConfirm(BaseModel):
+    phone_number: str
+    code: str = Field(min_length=4, max_length=8)
+
+
 class LogoutRequest(BaseModel):
     token: str = Field(max_length=2000)
 
@@ -473,9 +486,9 @@ class ResumeInfoDto(BaseModel):
     uploaded_at: str
 
 
-# ----------------------- Password reset by SMS (Pillar 24) -----------------------
+# ----------------------- Password reset by code (Pillar 24) -----------------------
 class PhoneRequest(BaseModel):
-    """Asks for an SMS code, for a password reset or a registration."""
+    """Asks for a one-time code, for a password reset or a registration."""
     phone_number: str
 
 

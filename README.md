@@ -98,8 +98,11 @@ DATABASE_URL=sqlite:///./test.db python -m pytest     # SQL store
 
 | File | Covers |
 |------|--------|
-| `test_security.py` | sign-in, tokens, encryption, resume, SMS codes, quiz timing (T-1 ... T-17 of the thesis, table 3.3) |
+| `test_security.py` | sign-in, tokens, encryption, resume, one-time codes, quiz timing (T-1 ... T-17 of the thesis, table 3.3) |
 | `test_fraud.py` | fraud rules, alerts, blocking (T-18 ... T-25) |
+| `test_code_sender.py` | what goes to Telegram Gateway, failures stay in the log |
+| `test_device_proof.py` | copied tokens, wrong clock, repeated requests, automatic block and its lifting |
+| `test_attestation.py` | foreign signature, unlocked phone, forged, old and revoked certificates |
 | `test_test_end.py` | tests broken off: XP of the sitting only, resending, quitting, repeated breaches |
 | `test_records.py` | profile numbers, badges, ranking, copied projects, sign-out, change log (T-26, T-27) |
 | `test_arena.py` | the battle, forged and replayed frames, lost connections |
@@ -142,10 +145,10 @@ Candidate app contract — identical paths to `ApiRoutes.kt`:
 | Method | Path | Purpose |
 |--------|------|---------|
 | GET | `/auth/public-key` | RSA public key for password sealing (Pillar 7) |
-| POST | `/auth/register/code` | SMS code that proves the number before registration |
+| POST | `/auth/register/code` | code sent to Telegram; proves the number before registration |
 | POST | `/auth/register` · `/auth/login` · `/auth/refresh` | dual-token auth + rotation; RSA-OAEP decrypt + HIBP breach gate |
 | POST | `/auth/logout` (portal: `/interviewer/logout`) | ends the session the token belongs to |
-| POST | `/auth/password-reset/request` · `/auth/password-reset/confirm` | password reset by 6-digit SMS code |
+| POST | `/auth/password-reset/request` · `/auth/password-reset/confirm` | password reset by a 6-digit code sent to Telegram |
 | GET | `/majors` · `/interests?page&major` | onboarding; Claude lists interests for a major that has none |
 | POST | `/onboarding` | save profile (major dedup + sanitize) |
 | GET | `/users/me` · `/leaderboard?scope=` | profile / rankings of real candidates (top 10 + own place) |
@@ -212,14 +215,16 @@ app-only; 25–28 are not used. Paths are relative to `app/`.
 | 14 | Argon2id password hashing | `security/passwords.py` |
 | 15 | Single live session; sign-out ends it | `security/deps.py`, `routers/auth.py` |
 | 16 | Dual tokens, refresh rotation and reuse detection | `security/jwt_handler.py`, `routers/auth.py` |
+| 26 | Tokens tied to a Keystore key of the phone: every request is signed; a copied token opens nothing and blocks the account until its owner resets the password (tokens of the web portal are not tied) | `security/device_proof.py`, `security/deps.py`, `security/fraud.py` |
+| 27 | Only the original app signs in (Android Key Attestation): the secure hardware names the package, the certificate the APK was signed with and the state of the bootloader; a patched and re-signed copy, an emulator or an unlocked phone is refused. Off until `TAYANCH_APP_CERT_SHA256` is set | `security/attestation.py`, `routers/auth.py` |
 | 17 | Arena WebSocket: token before accept, origin, room, signed frames, replay protection | `routers/arena.py`, `services/battle.py`, `security/ws_security.py` |
 | 18 | Token-bucket rate limiting | `security/rate_limit.py` |
 | 21 | Password strength gate and leaked-password check (HIBP, k-anonymity) | `security/passwords.py`, `security/breach.py` |
 | 22 | Two-layer PII encryption (AES-256-GCM + pgcrypto), blind index, encrypted resumes | `security/field_crypto.py`, `db/pg.py`, `routers/resume.py` |
 | 22 | Reading time and distractions reported by the app: statistics only, no XP | `routers/roadmap.py` |
 | 23 | Sign-in log (IP, device, time) and lockout after 5 failures | `security/audit.py` |
-| 24 | SMS codes for registration and password reset: CSPRNG, stored as HMAC, 5 min, 5 guesses, 3 sends per 15 min, no enumeration; a reset ends the session | `security/otp.py`, `services/sms.py`, `routers/auth.py` |
-| 30 | Fraud rules: new device, shared device or IP, password spraying, too fast answers, repeatedly broken tests, forked, renamed or copied GitHub project; a person decides | `security/fraud.py`, `services/github.py`, `routers/admin_fraud.py`, `routers/security_alerts.py` |
+| 24 | One-time codes for registration and password reset through Telegram Gateway (`TAYANCH_CODE_PROVIDER=telegram` and its token; by default the code is only written to the server log): CSPRNG, stored as HMAC, 5 min, 5 guesses, 3 sends per 15 min, no enumeration; a reset ends the session | `security/otp.py`, `services/code_sender.py`, `routers/auth.py` |
+| 30 | Fraud rules: new device, shared device or IP, password spraying, too fast answers, repeatedly broken tests, forked, renamed or copied GitHub project; a person decides, except for a stolen token (26) | `security/fraud.py`, `services/github.py`, `routers/admin_fraud.py`, `routers/security_alerts.py` |
 | · | Role checks: candidate, interviewer, administrator; only the assigned interviewer scores | `security/deps.py`, `routers/interviewer.py` |
 | · | Append-only change log of interview, application and account decisions | `security/audit.py`, `routers/admin_fraud.py` |
 | · | Short-lived Agora tokens bound to one channel | `services/agora.py` |

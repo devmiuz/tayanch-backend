@@ -26,7 +26,7 @@ import sqlalchemy as sa
 
 from app.db.store import (
     Application, AuditEntry, FraudEvent, InterviewRequest, LoginEvent, PasswordReset, QuestionReport, ReadingSession, Resume,
-    Storage, Submission, User, seed_admin, seed_initial,
+    Storage, Submission, User, seed_admin, seed_initial, without_name,
 )
 from app.security import field_crypto as fc
 
@@ -56,7 +56,17 @@ users_t = sa.Table(
     sa.Column("refresh_jti", sa.String, nullable=True),
     sa.Column("arena_wins", sa.Integer, nullable=False, default=0, server_default="0"),
     sa.Column("blocked", sa.Boolean, nullable=False, default=False, server_default=sa.false()),
+    sa.Column("block_reason", sa.String(30), nullable=False, default="", server_default=""),
+    sa.Column("deleted_at", sa.DateTime(timezone=True), nullable=True),     # soft delete: the row stays
+    sa.Column("erased_at", sa.DateTime(timezone=True), nullable=True),      # its personal data is gone
 )
+
+_LIVE = users_t.c.deleted_at.is_(None)
+
+
+def _of_live(owner):
+    """Rows of a closed account are as good as gone, although they are erased later."""
+    return owner.in_(sa.select(users_t.c.id).where(_LIVE))
 
 requests_t = sa.Table(
     "interview_requests", _metadata,
@@ -221,6 +231,9 @@ resumes_t = sa.Table(
 
 # Columns added after a table was first released: create_all does not alter tables.
 _ADDED = ((users_t, "blocked", "BOOLEAN NOT NULL DEFAULT FALSE"),
+          (users_t, "block_reason", "VARCHAR(30) NOT NULL DEFAULT ''"),
+          (users_t, "deleted_at", "TIMESTAMP WITH TIME ZONE"),
+          (users_t, "erased_at", "TIMESTAMP WITH TIME ZONE"),
           (users_t, "arena_wins", "INTEGER NOT NULL DEFAULT 0"),
           (login_events_t, "device_id", "VARCHAR(64) NOT NULL DEFAULT ''"),
           (submissions_t, "checked", "BOOLEAN NOT NULL DEFAULT FALSE"),
@@ -244,8 +257,9 @@ def _normalize(url: str) -> str:
     return url
 
 
-def _user_values(u: User, enc, exclude_id: bool = False) -> dict:
-    """`enc` applies layer 2 (pgcrypto) on PostgreSQL, identity elsewhere."""
+def _user_values(u: User, enc, update: bool = False) -> dict:
+    """`enc` applies layer 2 (pgcrypto) on PostgreSQL, identity elsewhere. An update leaves
+    the session alone, see Storage.save_user."""
     v = dict(
         id=u.id, phone_index=fc.phone_index(u.phone), full_name=u.full_name,
         password_hash=u.password_hash, role=u.role, age=u.age, onboarded=u.onboarded,
@@ -257,8 +271,9 @@ def _user_values(u: User, enc, exclude_id: bool = False) -> dict:
     for attr, col, aad in _PII:
         layer1 = fc.encrypt_field(str(getattr(u, attr)), aad)   # layer 1: AES-256-GCM
         v[col] = enc(layer1)                                     # layer 2: pgcrypto
-    if exclude_id:
-        v.pop("id")
+    if update:
+        for name in ("id", "active_sid", "refresh_jti"):
+            v.pop(name)
     return v
 
 
@@ -272,6 +287,7 @@ def _row_to_user(r) -> User:
         current_xp=r["current_xp"] or 0, interview_score=r["interview_score"] or 0,
         completed_content=set(r["completed_content"] or []),
         active_sid=r["active_sid"], refresh_jti=r["refresh_jti"], blocked=bool(r["blocked"]),
+        block_reason=r["block_reason"],
         arena_wins=r["arena_wins"],
     )
 
@@ -399,12 +415,12 @@ class PostgresStorage(Storage):
     # users
     def by_phone(self, phone):
         with self.engine.connect() as c:
-            row = c.execute(self._user_select().where(users_t.c.phone_index == fc.phone_index(phone))).mappings().first()
+            row = c.execute(self._user_select().where(users_t.c.phone_index == fc.phone_index(phone), _LIVE)).mappings().first()
         return _row_to_user(row) if row else None
 
     def by_id(self, user_id):
         with self.engine.connect() as c:
-            row = c.execute(self._user_select().where(users_t.c.id == user_id)).mappings().first()
+            row = c.execute(self._user_select().where(users_t.c.id == user_id, _LIVE)).mappings().first()
         return _row_to_user(row) if row else None
 
     def add_user(self, user):
@@ -413,13 +429,62 @@ class PostgresStorage(Storage):
 
     def save_user(self, user):
         with self.engine.begin() as c:
-            c.execute(sa.update(users_t).where(users_t.c.id == user.id)
-                      .values(**_user_values(user, self._enc, exclude_id=True)))
+            c.execute(sa.update(users_t).where(users_t.c.id == user.id, _LIVE)
+                      .values(**_user_values(user, self._enc, update=True)))
 
-    def end_session(self, user_id, sid):
+    def open_session(self, user_id, sid, jti):
         with self.engine.begin() as c:
-            c.execute(sa.update(users_t).where(users_t.c.id == user_id, users_t.c.active_sid == sid)
+            c.execute(sa.update(users_t).where(users_t.c.id == user_id, _LIVE, users_t.c.blocked.is_(False))
+                      .values(active_sid=sid, refresh_jti=jti))
+
+    def rotate_refresh(self, user_id, sid, old_jti, new_jti):
+        u = users_t.c
+        with self.engine.begin() as c:
+            return c.execute(sa.update(users_t)
+                             .where(u.id == user_id, u.active_sid == sid, u.refresh_jti == old_jti)
+                             .values(refresh_jti=new_jti)).rowcount == 1
+
+    def end_session(self, user_id, sid=None):
+        this = [] if sid is None else [users_t.c.active_sid == sid]
+        with self.engine.begin() as c:
+            c.execute(sa.update(users_t).where(users_t.c.id == user_id, *this)
                       .values(active_sid=None, refresh_jti=None))
+
+    def close_account(self, user_id, now):
+        with self.engine.begin() as c:
+            return c.execute(sa.update(users_t).where(users_t.c.id == user_id, _LIVE).values(
+                deleted_at=now, active_sid=None, refresh_jti=None,
+                phone_index=f"deleted:{user_id}")).rowcount == 1          # the number may register again
+
+    def accounts_to_erase(self, closed_before):
+        u = users_t.c
+        with self.engine.connect() as c:
+            return list(c.execute(sa.select(u.id).where(u.erased_at.is_(None), u.deleted_at < closed_before)).scalars())
+
+    def erase_account(self, user_id, now):
+        e, log = fraud_events_t.c, login_events_t.c
+        with self.engine.begin() as c:                    # everything or nothing
+            name = c.execute(sa.select(users_t.c.full_name)
+                             .where(users_t.c.id == user_id, sa.not_(_LIVE))).scalar_one_or_none()
+            if name is None:
+                return
+            for repo in c.execute(sa.select(submissions_t.c.repo).where(submissions_t.c.user_id == user_id)).scalars().all():
+                for event_id, detail in c.execute(sa.select(e.id, e.detail).where(
+                        e.rule == "DUPLICATE_REPO", e.detail.contains(repo, autoescape=True))).all():
+                    c.execute(sa.update(fraud_events_t).where(e.id == event_id)
+                              .values(detail=without_name(detail, name, repo)[:400]))
+            for table, column in ((resumes_t, "user_id"), (applications_t, "candidate_id"), (requests_t, "candidate_id"),
+                                  (quiz_attempts_t, "user_id"), (submissions_t, "user_id"), (reading_sessions_t, "user_id"),
+                                  (question_reports_t, "user_id"), (fraud_events_t, "user_id")):
+                c.execute(sa.delete(table).where(table.c[column] == user_id))
+            numbers = c.execute(sa.select(log.phone_index).where(log.user_id == user_id).distinct()).scalars().all()
+            c.execute(sa.delete(login_events_t).where(sa.or_(
+                log.user_id == user_id, sa.and_(log.user_id.is_(None), log.phone_index.in_(numbers)))))
+            c.execute(sa.update(audit_log_t).where(audit_log_t.c.actor_id == user_id).values(ip=""))
+            c.execute(sa.update(users_t).where(users_t.c.id == user_id).values(
+                phone_enc=b"", expected_salary_enc=None, full_name="", password_hash="", age=0, major="",
+                interest_ids=[], completed_content=[], current_xp=0, interview_score=0, arena_wins=0,
+                onboarded=False, erased_at=now))
 
     # quiz attempts
     @staticmethod
@@ -509,7 +574,7 @@ class PostgresStorage(Storage):
     @staticmethod
     def _ranked_users(major):
         u = users_t.c
-        rules = [u.role == "CANDIDATE", u.onboarded.is_(True), u.blocked.is_(False)]
+        rules = [u.role == "CANDIDATE", u.onboarded.is_(True), u.blocked.is_(False), _LIVE]
         return rules if major is None else [*rules, u.major == major]
 
     def top_candidates(self, major, limit, without):
@@ -554,7 +619,7 @@ class PostgresStorage(Storage):
         self._upsert(question_reports_t, ("user_id", "question_id"), vars(report))
 
     def list_reports(self, limit=200):
-        return self._rows(sa.select(question_reports_t)
+        return self._rows(sa.select(question_reports_t).where(_of_live(question_reports_t.c.user_id))
                           .order_by(question_reports_t.c.created_at.desc()).limit(limit), QuestionReport)
 
     def put_submission(self, submission):
@@ -564,7 +629,7 @@ class PostgresStorage(Storage):
         return self._rows(sa.select(submissions_t).where(submissions_t.c.user_id == user_id), Submission)
 
     def all_submissions(self):
-        return self._rows(sa.select(submissions_t), Submission)
+        return self._rows(sa.select(submissions_t).where(_of_live(submissions_t.c.user_id)), Submission)
 
     # majors
     def add_major(self, name):
@@ -597,12 +662,13 @@ class PostgresStorage(Storage):
 
     def get_request(self, request_id):
         with self.engine.connect() as c:
-            row = c.execute(sa.select(requests_t).where(requests_t.c.request_id == request_id)).mappings().first()
+            row = c.execute(sa.select(requests_t).where(requests_t.c.request_id == request_id,
+                                                        _of_live(requests_t.c.candidate_id))).mappings().first()
         return _row_to_req(row) if row else None
 
     def list_requests(self):
         with self.engine.connect() as c:
-            rows = c.execute(sa.select(requests_t)).mappings().all()
+            rows = c.execute(sa.select(requests_t).where(_of_live(requests_t.c.candidate_id))).mappings().all()
         return [_row_to_req(r) for r in rows]
 
     def save_request(self, req):
@@ -661,11 +727,13 @@ class PostgresStorage(Storage):
 
     def get_application(self, application_id):
         with self.engine.connect() as c:
-            row = c.execute(sa.select(applications_t).where(applications_t.c.id == application_id)).mappings().first()
+            row = c.execute(sa.select(applications_t).where(
+                applications_t.c.id == application_id, _of_live(applications_t.c.candidate_id))).mappings().first()
         return Application(**dict(row)) if row else None
 
     def list_applications(self, candidate_id=None):
-        query = sa.select(*(col for col in applications_t.c if col.name != "resume_blob"))
+        query = sa.select(*(col for col in applications_t.c if col.name != "resume_blob")).where(
+            _of_live(applications_t.c.candidate_id))
         if candidate_id is not None:
             query = query.where(applications_t.c.candidate_id == candidate_id)
         with self.engine.connect() as c:
@@ -728,10 +796,10 @@ class PostgresStorage(Storage):
             fraud_events_t.c.created_at >= since, *(fraud_events_t.c[k] == v for k, v in where.items()))
             .order_by(fraud_events_t.c.created_at.desc()), FraudEvent)
 
-    def set_blocked(self, user_id, blocked):
+    def set_blocked(self, user_id, blocked, reason=""):
         ended = {"active_sid": None, "refresh_jti": None} if blocked else {}
         with self.engine.begin() as c:
-            c.execute(sa.update(users_t).where(users_t.c.id == user_id).values(blocked=blocked, **ended))
+            c.execute(sa.update(users_t).where(users_t.c.id == user_id, _LIVE).values(blocked=blocked, block_reason=reason, **ended))
 
     # resumes
     def put_resume(self, r):

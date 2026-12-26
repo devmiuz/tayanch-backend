@@ -12,15 +12,21 @@ from __future__ import annotations
 from typing import Optional
 
 import jwt
-from fastapi import Depends, Header, HTTPException, status
+from fastapi import Depends, Header, HTTPException, Request, status
 
 from app.db.store import User, store
-from app.security import jwt_handler
+from app.security import device_proof, fraud, jwt_handler
 
 _UNAUTH = HTTPException(status.HTTP_401_UNAUTHORIZED, "Avtorizatsiya talab qilinadi",
                         headers={"WWW-Authenticate": "Bearer"})
 
 BLOCKED = "Hisobingiz bloklangan. Qo'llab-quvvatlash xizmatiga murojaat qiling"
+LOCKED = ("Hisobingizga boshqa qurilmadan ruxsatsiz kirishga urinildi, shuning uchun u bloklandi. "
+          "Blokdan chiqarish uchun parolni tiklang")
+
+
+def blocked_message(user: User) -> str:
+    return LOCKED if user.block_reason == fraud.TOKEN_THEFT else BLOCKED
 
 
 def _bearer(authorization: Optional[str]) -> str:
@@ -29,7 +35,7 @@ def _bearer(authorization: Optional[str]) -> str:
     return authorization[7:]
 
 
-def current_user(authorization: Optional[str] = Header(default=None)) -> User:
+def current_user(request: Request, authorization: Optional[str] = Header(default=None)) -> User:
     token = _bearer(authorization)
     try:
         claims = jwt_handler.decode(token, expected_typ="access")
@@ -43,12 +49,15 @@ def current_user(authorization: Optional[str] = Header(default=None)) -> User:
     if user is None:
         raise _UNAUTH
     if user.blocked:
-        raise HTTPException(status.HTTP_401_UNAUTHORIZED, BLOCKED)
+        raise HTTPException(status.HTTP_401_UNAUTHORIZED, blocked_message(user))
     # Single-session concurrency: the token's sid must be the live one.
     if user.active_sid is None or claims.get("sid") != user.active_sid:
         raise HTTPException(status.HTTP_401_UNAUTHORIZED,
                             "Sessiya boshqa qurilmada ochilgan",
                             headers={"WWW-Authenticate": "Bearer"})
+    if not device_proof.is_owner(request, claims):          # Pillar 26
+        fraud.token_stolen(user, request)
+        raise _UNAUTH
     return user
 
 

@@ -8,6 +8,9 @@ HMAC app-signature gate (13). Per-route pillars live in the routers/services.
 """
 from __future__ import annotations
 
+import asyncio
+from contextlib import asynccontextmanager
+
 from fastapi import FastAPI
 from fastapi.middleware.cors import CORSMiddleware
 from starlette.middleware.base import BaseHTTPMiddleware
@@ -15,16 +18,26 @@ from starlette.requests import Request
 
 from app.config import settings
 from app.routers import (
-    admin_fraud, admin_vacancies, arena, auth, career, interviewer, onboarding, profile, quiz,
+    account, admin_fraud, admin_vacancies, arena, auth, career, interviewer, onboarding, profile, quiz,
     resume, roadmap, security_alerts, vacancies,
 )
 from app.security.app_signature import AppSignatureMiddleware
 from app.security.rate_limit import RateLimitMiddleware
+from app.services import erasure
+
+
+@asynccontextmanager
+async def _lifespan(_: FastAPI):
+    cleaner = asyncio.create_task(erasure.run_forever())      # Pillar 28
+    yield
+    cleaner.cancel()
+
 
 app = FastAPI(
     title="Tayanch API",
     version="1.0.0",
     description="Secure career-accelerator backend (Android candidate app + React interviewer portal).",
+    lifespan=_lifespan,
 )
 
 _DOCS_PATHS = ("/docs", "/redoc", "/openapi.json")
@@ -59,7 +72,7 @@ app.add_middleware(
 )
 
 for r in (auth, onboarding, profile, roadmap, quiz, career, arena, vacancies,
-          interviewer, admin_vacancies, admin_fraud, resume, security_alerts):
+          interviewer, admin_vacancies, admin_fraud, resume, security_alerts, account):
     app.include_router(r.router)
 app.include_router(admin_vacancies.applications)
 

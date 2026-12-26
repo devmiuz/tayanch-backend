@@ -1,7 +1,7 @@
 """Pillar 30 — fraud detection with plain rules.
 
 Each rule looks at what the server has recorded itself and, when something is out of
-the ordinary, stores a FraudEvent with a risk score. Nothing is blocked here: a shared
+the ordinary, stores a FraudEvent with a risk score. Almost nothing is blocked here: a shared
 Wi-Fi or a new phone looks suspicious and is perfectly honest, so a person decides
 (routers/admin_fraud.py). The owner of an account is asked about new devices too
 (routers/security_alerts.py).
@@ -12,6 +12,9 @@ Wi-Fi or a new phone looks suspicious and is perfectly honest, so a person decid
   PASSWORD_SPRAY  one address fails to open several different accounts
   FAST_ANSWERS    a run of right answers quicker than the question can be read
   TEST_EXITS      tests broken off again and again by leaving the app, a call...
+  TOKEN_THEFT     a sign-in token used without the key of its phone (security/device_proof.py).
+                  The one rule that blocks by itself, since no honest use looks like this.
+                  The owner lifts the block with a password reset
   DUPLICATE_REPO  a repository, its fork, renamed or copied version handed in by another candidate
 
 A failing rule is logged and never breaks the request that triggered it.
@@ -25,13 +28,18 @@ import re
 from datetime import datetime, timedelta, timezone
 from typing import Optional
 
+from starlette.requests import HTTPConnection
+
 from app.config import settings
 from app.db.store import FraudEvent, LoginEvent, Submission, User, store
+from app.security import audit
 from app.services import github
 
 log = logging.getLogger("tayanch.fraud")
 
+TOKEN_THEFT = "TOKEN_THEFT"
 TITLES = {
+    TOKEN_THEFT: "O'g'irlangan token",
     "NEW_DEVICE": "Yangi qurilmadan kirish",
     "SHARED_DEVICE": "Bitta qurilmada ko'p hisob",
     "SHARED_IP": "Bitta IP manzildan ko'p ro'yxatdan o'tish",
@@ -102,7 +110,7 @@ def after_login(user: User, login: LoginEvent) -> None:
     if earlier and login.device_id not in {e.device_id for e in earlier}:
         resets = store.login_events(now() - _DAY, user_id=user.id, success=True, channel="reset")
         if resets:
-            score, why = 80, "Bundan oldin parol SMS orqali tiklangan."
+            score, why = 80, "Bundan oldin parol kod orqali tiklangan."
         elif _network(login.ip) not in {_network(e.ip) for e in earlier}:
             score, why = 50, "Tarmoq ham yangi."
         else:
@@ -128,6 +136,30 @@ def after_failed_login(login: LoginEvent) -> None:
     if len(targets) >= settings.fraud_ip_targets:
         _flag("PASSWORD_SPRAY", 70, f"15 daqiqada {len(targets)} ta turli hisobga noto'g'ri parol kiritilgan.",
               login.ip, login=login)
+
+
+# ------------------------------- stolen token --------------------------------
+def token_stolen(user: User, conn: HTTPConnection) -> None:
+    """Blocks the account at once. The block ends the session, so the copy is dead too."""
+    store.set_blocked(user.id, True, TOKEN_THEFT)
+    audit.record_change(conn, None, "ACCOUNT_BLOCK", user.id, user.id, "ACTIVE", "BLOCKED")
+    _report_theft(user, conn)
+
+
+@_never_breaks
+def _report_theft(user: User, conn: HTTPConnection) -> None:
+    ip = audit.client_ip(conn)
+    store.add_fraud_event(FraudEvent(
+        rule=TOKEN_THEFT, score=90, subject=user.id, user_id=user.id, ip=ip, device_id=audit.device_id(conn),
+        detail=f"Token {ip} manzildan boshqa qurilmada ishlatildi. Hisob avtomatik bloklandi.",
+        device_name=audit.user_agent(conn)))
+
+
+def owner_returned(user: User, conn: HTTPConnection) -> None:
+    """After a password reset. A block set by the administrator stays."""
+    if user.blocked and user.block_reason == TOKEN_THEFT:
+        store.set_blocked(user.id, False)
+        audit.record_change(conn, user, "ACCOUNT_BLOCK", user.id, user.id, "BLOCKED", "ACTIVE")
 
 
 # --------------------------------- learning ----------------------------------

@@ -1,4 +1,4 @@
-"""Fraud detection: SMS check at registration, rules, owner alerts, administrator."""
+"""Fraud detection: phone check at registration, rules, owner alerts, administrator."""
 import uuid
 from datetime import timedelta
 
@@ -11,7 +11,7 @@ from app.security.passwords import hash_password
 from app.security.rate_limit import RateLimitMiddleware
 from app.services import grading
 from tests.test_security import (
-    INTERVIEWER, PASSWORD, bearer, login, new_phone, portal, raw_rows, register, sign_up, sms_code, sql_only,
+    INTERVIEWER, PASSWORD, bearer, login, new_phone, portal, raw_rows, register, sign_up, reg_code, sql_only,
 )
 
 BLOCK = "/api/v1/admin/users/{}/block"
@@ -50,9 +50,9 @@ def new_ip():
 
 
 # ------------------------------- registration --------------------------------
-def test_registration_needs_the_code_from_the_sms(client):
+def test_registration_needs_the_code(client):
     phone = new_phone()
-    code = sms_code(client, phone)
+    code = reg_code(client, phone)
     wrong = f"{(int(code) + 1) % 10 ** 6:06d}"
     assert sign_up(client, phone, wrong).status_code == 400
     assert store.by_phone(phone) is None
@@ -62,29 +62,32 @@ def test_registration_needs_the_code_from_the_sms(client):
 
 def test_registration_code_burns_after_five_guesses(client):
     phone = new_phone()
-    code = sms_code(client, phone)
+    code = reg_code(client, phone)
     wrong = f"{(int(code) + 1) % 10 ** 6:06d}"
     assert [sign_up(client, phone, wrong).status_code for _ in range(5)] == [400] * 4 + [429]
     assert sign_up(client, phone, code).status_code == 400
 
 
-def test_registered_number_gets_the_same_answer_and_no_code(client, sms):
+def test_only_the_owner_learns_that_a_number_has_an_account(client, codes):
     phone, _ = register(client)
     known = client.post("/api/v1/auth/register/code", json={"phone_number": phone})
     unknown = client.post("/api/v1/auth/register/code", json={"phone_number": new_phone()})
     assert (known.status_code, known.json()) == (unknown.status_code, unknown.json())
-    assert "hisob bor" in sms[0][1] and not any(ch.isdigit() for ch in sms[0][1])
+    code = next(c for p, c in codes if p == phone)
+    wrong = f"{(int(code) + 1) % 10 ** 6:06d}"
+    assert sign_up(client, phone, wrong).status_code == 400
+    assert sign_up(client, phone, code).status_code == 409
 
 
 def test_a_registration_code_cannot_reset_a_password(client):
     phone = new_phone()
-    code = sms_code(client, phone)
+    code = reg_code(client, phone)
     store.create_candidate(phone, "Sinov", 22, hash_password(PASSWORD))
     assert client.post("/api/v1/auth/password-reset/confirm", json={
         "phone_number": phone, "code": code, "new_password": PASSWORD + "x"}).status_code == 400
 
 
-def test_one_address_cannot_order_endless_sms(client, monkeypatch, behind_proxy):
+def test_one_address_cannot_order_endless_codes(client, monkeypatch, behind_proxy):
     monkeypatch.setattr(settings, "otp_max_sends_per_ip", 3)
     ip = {"X-Forwarded-For": new_ip()}
     codes = [client.post("/api/v1/auth/register/code", headers=ip, json={"phone_number": new_phone()}).status_code
@@ -104,11 +107,11 @@ def test_new_device_is_flagged_and_known_one_is_not(client, behind_proxy):
     assert sorted(e.score for e in events(phone, "NEW_DEVICE")) == [20, 50]
 
 
-def test_new_device_after_a_password_reset_scores_high(client, sms):
+def test_new_device_after_a_password_reset_scores_high(client, codes):
     phone, _ = register(client, device())
     thief = device()
     client.post("/api/v1/auth/password-reset/request", headers=thief, json={"phone_number": phone})
-    code = next(t for p, t in sms if p == phone).split("kodi ")[1][:6]
+    code = next(c for p, c in codes if p == phone)
     assert client.post("/api/v1/auth/password-reset/confirm", headers=thief, json={
         "phone_number": phone, "code": code, "new_password": PASSWORD}).status_code == 200
     sign_in(client, phone, thief)
@@ -319,6 +322,7 @@ def test_old_database_gets_the_new_columns():
     import sqlalchemy as sa
     from app.db.pg import _ADDED
     with store.engine.begin() as c:
+        c.execute(sa.text("DELETE FROM users WHERE deleted_at IS NOT NULL"))     # losing the mark would reopen them
         for table, column, _ in _ADDED:
             c.execute(sa.text(f"ALTER TABLE {table.name} DROP COLUMN {column}"))
     store._add_columns()

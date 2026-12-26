@@ -26,10 +26,12 @@ from starlette.requests import Request
 from starlette.responses import JSONResponse
 
 from app.config import settings
+from app.security.device_proof import RETRY_HEADER
 
 _WINDOW_SEC = 300
 # Endpoints reachable before the app can sign (and the docs/health probes).
-_EXEMPT_PREFIXES = ("/docs", "/openapi.json", "/redoc", "/health", "/api/v1/interviewer", "/api/v1/admin")
+_EXEMPT_PREFIXES = ("/docs", "/openapi.json", "/redoc", "/health", "/api/v1/interviewer", "/api/v1/admin",
+                    "/api/v1/account-deletion")
 _seen_nonces: dict[str, float] = {}
 
 
@@ -55,7 +57,7 @@ class AppSignatureMiddleware(BaseHTTPMiddleware):
             return self._deny("So'rov imzosi yo'q")
         try:
             if abs(now - float(ts)) > _WINDOW_SEC:
-                return self._deny("So'rov vaqti eskirgan")
+                return self._deny("So'rov vaqti eskirgan", again=True)
         except ValueError:
             return self._deny("Noto'g'ri timestamp")
 
@@ -64,7 +66,7 @@ class AppSignatureMiddleware(BaseHTTPMiddleware):
             if now - seen_at > _WINDOW_SEC:
                 _seen_nonces.pop(k, None)
         if nonce in _seen_nonces:
-            return self._deny("Nonce qayta ishlatildi")
+            return self._deny("Nonce qayta ishlatildi", again=True)
 
         want = expected_signature(request.method, request.url.path, ts, nonce)
         if not hmac.compare_digest(want, sig):  # constant-time compare
@@ -74,5 +76,6 @@ class AppSignatureMiddleware(BaseHTTPMiddleware):
         return await call_next(request)
 
     @staticmethod
-    def _deny(reason: str) -> JSONResponse:
-        return JSONResponse({"status": "FORBIDDEN", "message": reason}, status_code=403)
+    def _deny(reason: str, again: bool = False) -> JSONResponse:
+        return JSONResponse({"status": "FORBIDDEN", "message": reason}, status_code=403,
+                            headers={RETRY_HEADER: "1"} if again else None)

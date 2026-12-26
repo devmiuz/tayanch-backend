@@ -2,7 +2,6 @@
 import base64
 import itertools
 import os
-import re
 import struct
 import uuid
 import zlib
@@ -38,14 +37,14 @@ def login(client, phone, password):
     return client.post("/api/v1/auth/login", json={"phone_number": phone, "password": password})
 
 
-def sms_code(client, phone):
-    """Asks for a registration code and reads it from the outgoing SMS."""
+def reg_code(client, phone):
+    """Asks for a registration code and returns it."""
     sent = []
     with pytest.MonkeyPatch.context() as mp:
-        mp.setattr(auth_router, "send_sms", lambda _, text: sent.append(text))
+        mp.setattr(auth_router, "send_code", lambda _, code: sent.append(code))
         resp = client.post("/api/v1/auth/register/code", json={"phone_number": phone})
     assert resp.status_code == 200, resp.text
-    return re.search(r"\d{6}", sent[0])[0]
+    return sent[0]
 
 
 def sign_up(client, phone, code, headers=None):
@@ -55,7 +54,7 @@ def sign_up(client, phone, code, headers=None):
 
 def register(client, headers=None):
     phone = new_phone()
-    return phone, bearer(sign_up(client, phone, sms_code(client, phone), headers))
+    return phone, bearer(sign_up(client, phone, reg_code(client, phone), headers))
 
 
 def upload(client, auth, data=PDF, name="cv.pdf"):
@@ -161,26 +160,26 @@ def ask_code(client, phone):
     return client.post("/api/v1/auth/password-reset/request", json={"phone_number": phone})
 
 
-def test_t15_wrong_code_burns_after_five_attempts(client, sms):
+def test_t15_wrong_code_burns_after_five_attempts(client, codes):
     phone, _ = register(client)
     ask_code(client, phone)
-    code = re.search(r"\d{6}", sms[-1][1]).group()
+    code = codes[-1][1]
     wrong = "000000" if code != "000000" else "111111"
     assert [reset(client, phone, wrong).status_code for _ in range(5)] == [400] * 4 + [429]
     assert reset(client, phone, code).status_code == 400              # even the right code is dead
 
 
-def test_t16_unknown_number_gets_same_answer(client, sms):
+def test_t16_unknown_number_gets_same_answer(client, codes):
     phone, _ = register(client)
     known, unknown = ask_code(client, phone), ask_code(client, new_phone())
     assert (known.status_code, known.json()) == (unknown.status_code, unknown.json())
-    assert [p for p, _ in sms] == [phone]
+    assert [p for p, _ in codes] == [phone]
 
 
-def test_t17_reset_revokes_old_password_and_sessions(client, sms):
+def test_t17_reset_revokes_old_password_and_sessions(client, codes):
     phone, auth = register(client)
     ask_code(client, phone)
-    code = re.search(r"\d{6}", sms[-1][1]).group()
+    code = codes[-1][1]
     assert reset(client, phone, code).status_code == 200
     assert client.get("/api/v1/users/me", headers=auth).status_code == 401
     assert login(client, phone, PASSWORD).status_code == 401
