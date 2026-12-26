@@ -240,3 +240,11 @@ def test_the_web_page_works_without_the_app_signature(client, monkeypatch):
     monkeypatch.setattr(settings, "require_app_signature", True)
     assert client.post(WEB + "/request", json={"phone_number": new_phone()}).status_code == 200
     assert client.post("/api/v1/auth/password-reset/request", json={"phone_number": new_phone()}).status_code != 200
+
+
+def test_a_restart_does_not_bring_the_demo_candidate_back():
+    from app.db.store import InMemoryStorage, seed_initial
+    fresh = InMemoryStorage()
+    fresh.close_account(fresh.by_phone("+998901234567").id, datetime.now(timezone.utc))
+    seed_initial(fresh)
+    assert fresh.by_phone("+998901234567") is None

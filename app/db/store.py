@@ -20,6 +20,7 @@ from abc import ABC, abstractmethod
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
 from typing import List, Optional, Tuple
+from urllib.parse import parse_qs, urlsplit
 
 from app.db import seed
 from app.config import settings
@@ -455,7 +456,7 @@ class Storage(ABC):
 def seed_initial(storage: Storage) -> None:
     """Populate the demo dataset once (idempotent — skips if already present).
     Used by both back ends so local and server start from the same state."""
-    if storage.by_phone("+998901234567") is not None:
+    if storage.by_phone("+998900000000") is not None:      # staff cannot close their account, the demo candidate can
         return
 
     candidate = User(
@@ -845,9 +846,23 @@ class InMemoryStorage(Storage):
 
 
 # ------------------------------- selection -----------------------------------
+def ensure_private_link(url: str) -> None:
+    """In production the database is on another continent than the API. Without `verify-full`
+    the driver would silently fall back to an open connection, or trust any server, and the
+    queries carry personal data and the pgcrypto key. A name without a dot is a container
+    or this computer."""
+    parts = urlsplit(url)
+    host = parts.hostname or ""
+    local = host in ("127.0.0.1", "::1") or ("." not in host and ":" not in host)
+    if parts.scheme.startswith("postgres") and not local \
+            and parse_qs(parts.query).get("sslmode") != ["verify-full"]:
+        raise RuntimeError("DATABASE_URL points to another server: add ?sslmode=verify-full&sslrootcert=...")
+
+
 def _select_storage() -> Storage:
     url = os.getenv("DATABASE_URL", "").strip()
     if url:
+        ensure_private_link(url)
         from app.db.pg import PostgresStorage  # lazy: SQLAlchemy only needed on the server
         return PostgresStorage(url)
     return InMemoryStorage()

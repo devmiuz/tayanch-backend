@@ -53,7 +53,7 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - run: ./deploy/make-env.sh
-      - run: docker compose up -d --build --wait --wait-timeout 180
+      - run: docker compose -f docker-compose.yml -f docker-compose.local.yml up -d --build --wait --wait-timeout 180
       - name: Check HTTPS and login through the proxy
         run: |
           curl -ksf --retry 10 --retry-delay 2 --retry-all-errors https://localhost/health
@@ -61,7 +61,7 @@ jobs:
             -H 'Content-Type: application/json' \
             -d '{"phone_number":"+998901234567","password":"Tayanch2026!"}' -o /dev/null
       - if: failure()
-        run: docker compose logs --tail=100
+        run: docker compose -f docker-compose.yml -f docker-compose.local.yml logs --tail=100
 
   # Runs only after the EC2 server is ready: set the repository variable
   # DEPLOY_ENABLED=true and the secrets listed in README.md.
@@ -85,8 +85,8 @@ jobs:
         env:
           TARGET: ${{ secrets.EC2_USER }}@${{ secrets.EC2_HOST }}
         run: |
-          # .env stays on the server and is never touched from here.
-          rsync -az --delete --exclude .git --exclude .env \
+          # .env and the database certificate stay on the server and are never touched from here.
+          rsync -az --delete --exclude .git --exclude .env --exclude db-ca \
             -e "ssh -i ~/.ssh/id_deploy" ./ "$TARGET:tayanch-backend/"
           ssh -i ~/.ssh/id_deploy "$TARGET" \
             "cd tayanch-backend && docker compose up -d --build --wait --wait-timeout 180"

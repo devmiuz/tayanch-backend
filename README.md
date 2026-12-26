@@ -68,16 +68,25 @@ in FastAPI, then pgcrypto `pgp_sym_encrypt` in PostgreSQL — and phones are loo
 up through an HMAC blind index. A database created by an older build is migrated
 to the encrypted columns automatically on first boot. The same code is
 dialect-portable (it can also run on SQLite for tests). State changes persist via
-explicit `save_user` / `save_request` calls in the routers.
+explicit `save_user` / `save_request` calls in the routers; the session, a block and the
+closing of an account have methods of their own, so that a slow request cannot undo them.
+
+Closing an account is a soft delete: `users.deleted_at` is set and the row stays. From then
+on no storage method returns the user or what belongs to them, and the number may register
+again. `services/erasure.py` runs in the server every 6 hours and destroys the personal data
+of accounts closed more than 30 days ago (`erased_at`); an empty row and the change log
+remain. Copies in database backups are not touched.
 
 ## Docker
 
-`docker-compose.yml` starts three containers: Caddy (HTTPS, the only one exposed)
--> FastAPI -> PostgreSQL 16 with pgcrypto.
+In production only the code is on Amazon EC2: `docker-compose.yml` starts Caddy (HTTPS, the
+only container exposed) -> FastAPI. PostgreSQL, and with it all stored personal data, is on a
+VDS in Uzbekistan. `docker-compose.local.yml` adds a PostgreSQL 16 container, so that the
+whole stack runs on one computer:
 
 ```bash
 ./deploy/make-env.sh                  # or: ./deploy/make-env.sh api.example.uz
-docker compose up -d --build
+docker compose -f docker-compose.yml -f docker-compose.local.yml up -d --build
 curl -k https://localhost/health
 ```
 
@@ -87,6 +96,36 @@ With a real domain Caddy obtains a Let's Encrypt certificate by itself.
 
 The demo accounts below are seeded on first boot. Change their passwords before
 the server is opened to real users.
+
+### Database server
+
+1. On the VDS install PostgreSQL with pgcrypto (`postgresql-contrib`), create the database
+   and the role `tayanch`. The role must own the database: the server creates the tables and
+   the extension itself.
+2. Turn on TLS (`ssl = on`) with a certificate issued for the name of the VDS, and in
+   `pg_hba.conf` allow only `hostssl tayanch tayanch <EC2 address>/32 scram-sha-256`.
+   Open port 5432 in the firewall for that address only; give EC2 an Elastic IP.
+3. Queries carry the pgcrypto key, so keep them out of the log: `log_statement = none` and
+   `log_min_error_statement = panic`.
+4. On EC2 put the certificate (or its CA) into `~/tayanch-backend/db-ca/db.crt` and
+   `DATABASE_URL=...?sslmode=verify-full&sslrootcert=/run/db-ca/db.crt` into `.env`. The
+   server refuses to start with a remote database and a weaker `sslmode`.
+5. Make the backups on the VDS, so that they stay in the country too.
+
+A request needs several queries, and each one travels between the two servers: choose the
+AWS region with the lowest `ping` to the VDS. A single statement takes one trip (autocommit,
+`app/db/pg.py`); only methods that change several things together open a transaction.
+
+### Logs
+
+| Log | Where |
+|-----|-------|
+| sign-ins with IP, fraud events, change log | tables in PostgreSQL, on the VDS |
+| technical log of the API and Caddy (`docker compose logs`) | EC2, at most 50 MB per container |
+| PostgreSQL's own log | the VDS |
+
+Values of a query never appear in the technical log (`hide_parameters`). With
+`TAYANCH_CODE_PROVIDER=console` one-time codes do appear there: use `telegram` on a server.
 
 ## Tests
 
@@ -103,9 +142,12 @@ DATABASE_URL=sqlite:///./test.db python -m pytest     # SQL store
 | `test_code_sender.py` | what goes to Telegram Gateway, failures stay in the log |
 | `test_device_proof.py` | copied tokens, wrong clock, repeated requests, automatic block and its lifting |
 | `test_attestation.py` | foreign signature, unlocked phone, forged, old and revoked certificates |
+| `test_account.py` | tokens after sign-out and a new sign-in, closing an account, hiding and erasing its data |
 | `test_test_end.py` | tests broken off: XP of the sitting only, resending, quitting, repeated breaches |
 | `test_records.py` | profile numbers, badges, ranking, copied projects, sign-out, change log (T-26, T-27) |
 | `test_arena.py` | the battle, forged and replayed frames, lost connections |
+| `test_database_url.py` | a remote database only over checked TLS |
+| `test_pg.py` | one statement without a transaction, no values in errors, dropped connections |
 | `test_ai.py` | roadmaps and topic material, limits, fallback |
 | `test_vacancies.py` | search, logos, applications |
 
@@ -138,7 +180,7 @@ There is no default administrator: set `TAYANCH_ADMIN_PHONE` and `TAYANCH_ADMIN_
 
 ## Endpoints (all under `/api/v1`)
 
-All require a Bearer token except `/auth/*` and the portal's login and logout.
+All require a Bearer token except `/auth/*`, `/account-deletion/*` and the portal's login and logout.
 
 Candidate app contract — identical paths to `ApiRoutes.kt`:
 
@@ -147,7 +189,9 @@ Candidate app contract — identical paths to `ApiRoutes.kt`:
 | GET | `/auth/public-key` | RSA public key for password sealing (Pillar 7) |
 | POST | `/auth/register/code` | code sent to Telegram; proves the number before registration |
 | POST | `/auth/register` · `/auth/login` · `/auth/refresh` | dual-token auth + rotation; RSA-OAEP decrypt + HIBP breach gate |
-| POST | `/auth/logout` (portal: `/interviewer/logout`) | ends the session the token belongs to |
+| POST | `/auth/logout` (portal: `/interviewer/logout`) | ends the session the token belongs to; both tokens die at once |
+| POST | `/users/me/close` | closes the candidate's own account; needs the password |
+| POST | `/account-deletion/request` · `/account-deletion/confirm` | the same without the app, by a 6-digit code (used by the portal's `/delete-account`) |
 | POST | `/auth/password-reset/request` · `/auth/password-reset/confirm` | password reset by a 6-digit code sent to Telegram |
 | GET | `/majors` · `/interests?page&major` | onboarding; Claude lists interests for a major that has none |
 | POST | `/onboarding` | save profile (major dedup + sanitize) |
@@ -197,8 +241,8 @@ signs in on the same portal page):
 ## Where each security pillar lives
 
 The numbers are the ones in the code comments, here and in the Android app. The app's
-README has the full table with both sides. Numbers 2, 5, 8, 12, 19, 20 and 29 are
-app-only; 25–28 are not used. Paths are relative to `app/`.
+README has the full table with both sides. Numbers 2, 5, 8, 12, 19, 20, 25 and
+29 are app-only. Paths are relative to `app/`.
 
 | # | Pillar | File |
 |---|--------|------|
@@ -213,10 +257,11 @@ app-only; 25–28 are not used. Paths are relative to `app/`.
 | 11 | HSTS, CSP and other hardening headers; HTTPS by Caddy | `main.py`, `../deploy/Caddyfile` |
 | 13 | HMAC request signing (anti-Postman) | `security/app_signature.py` |
 | 14 | Argon2id password hashing | `security/passwords.py` |
-| 15 | Single live session; sign-out ends it | `security/deps.py`, `routers/auth.py` |
+| 15 | Single live session, checked on every request: sign-out, a new sign-in or closing the account kills both tokens at once | `security/deps.py`, `routers/auth.py` |
 | 16 | Dual tokens, refresh rotation and reuse detection | `security/jwt_handler.py`, `routers/auth.py` |
 | 26 | Tokens tied to a Keystore key of the phone: every request is signed; a copied token opens nothing and blocks the account until its owner resets the password (tokens of the web portal are not tied) | `security/device_proof.py`, `security/deps.py`, `security/fraud.py` |
 | 27 | Only the original app signs in (Android Key Attestation): the secure hardware names the package, the certificate the APK was signed with and the state of the bootloader; a patched and re-signed copy, an emulator or an unlocked phone is refused. Off until `TAYANCH_APP_CERT_SHA256` is set | `security/attestation.py`, `routers/auth.py` |
+| 28 | Closing an account: soft delete at once, personal data erased after 30 days. An account blocked by the administrator is refused, otherwise its owner could register anew | `routers/account.py`, `services/erasure.py`, `db/store.py` |
 | 17 | Arena WebSocket: token before accept, origin, room, signed frames, replay protection | `routers/arena.py`, `services/battle.py`, `security/ws_security.py` |
 | 18 | Token-bucket rate limiting | `security/rate_limit.py` |
 | 21 | Password strength gate and leaked-password check (HIBP, k-anonymity) | `security/passwords.py`, `security/breach.py` |

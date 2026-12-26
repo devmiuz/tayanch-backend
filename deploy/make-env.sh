@@ -8,9 +8,13 @@ if [ -e .env ]; then
   exit 1
 fi
 umask 077
+DB_PASSWORD=$(openssl rand -hex 24)
 cat > .env <<EOF
 DOMAIN=${1:-localhost}
-POSTGRES_PASSWORD=$(openssl rand -hex 24)
+# Database of docker-compose.local.yml. On the EC2 host replace the line with
+# DATABASE_URL=postgresql://tayanch:PASSWORD@VDS_NAME:5432/tayanch?sslmode=verify-full&sslrootcert=/run/db-ca/db.crt
+DATABASE_URL=postgresql://tayanch:$DB_PASSWORD@db:5432/tayanch
+POSTGRES_PASSWORD=$DB_PASSWORD
 TAYANCH_MASTER_KEY=$(openssl rand -base64 32)
 TAYANCH_DB_KEY=$(openssl rand -base64 32)
 TAYANCH_JWT_SECRET=$(openssl rand -hex 64)

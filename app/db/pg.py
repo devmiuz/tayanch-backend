@@ -12,12 +12,18 @@ On SQLite (tests) pgcrypto does not exist, so only layer 1 is applied there.
 The phone number is located through a keyed blind index (phone_index), never
 through the plaintext. All SQL is parameterised by SQLAlchemy, including the key.
 
-Each method uses a short connection/transaction from the engine pool, so the
-store stays stateless and thread-safe under uvicorn's worker threadpool.
+Each method takes a connection from the engine pool for a moment, so the store stays
+stateless and thread-safe under uvicorn's worker threadpool.
+
+The database is on another server, where every message costs a trip over the network.
+A method with a single statement therefore uses `self.auto`: PostgreSQL runs one statement
+completely or not at all by itself, and BEGIN and COMMIT would only add two trips. A method
+with several statements that belong together must use `self.engine.begin()`.
 """
 from __future__ import annotations
 
 import json
+import time
 import uuid
 from datetime import datetime, timezone
 from typing import List, Optional
@@ -311,10 +317,44 @@ def _row_to_req(r) -> InterviewRequest:
     )
 
 
+IDLE_CHECK_SEC = 30      # a connection unused for longer is checked before it is used again
+
+
+def _check_idle(engine: sa.Engine) -> None:
+    """`pool_pre_ping` asks "are you alive?" before every use, one more trip each time. Only a
+    connection that has been idle is worth the question: a firewall may have dropped it."""
+    @sa.event.listens_for(engine, "checkin")
+    def _returned(_, record):
+        record.info["used_at"] = time.monotonic()
+
+    @sa.event.listens_for(engine, "checkout")
+    def _taken(connection, record, _):
+        if time.monotonic() - record.info.get("used_at", time.monotonic()) < IDLE_CHECK_SEC:
+            return
+        try:
+            engine.dialect.do_ping(connection)
+        except engine.dialect.dbapi.Error as e:
+            raise sa.exc.InvalidatePoolError() from e      # the pool opens a new one and tries again
+
+
+def _connect(url: str) -> sa.Engine:
+    # hide_parameters: otherwise an error message carries the values of the query, the pgcrypto
+    # key among them, into the log of the API server.
+    if url.startswith("sqlite"):
+        return sa.create_engine(url, hide_parameters=True, connect_args={"check_same_thread": False})
+    engine = sa.create_engine(
+        _normalize(url), hide_parameters=True,
+        pool_size=15, max_overflow=5, pool_use_lifo=True,       # opening one takes many trips: keep them
+        connect_args={"connect_timeout": 10, "keepalives_idle": 30, "keepalives_interval": 10,
+                      "keepalives_count": 3, "tcp_user_timeout": 15000})
+    _check_idle(engine)
+    return engine
+
+
 class PostgresStorage(Storage):
     def __init__(self, url: str) -> None:
-        connect_args = {"check_same_thread": False} if url.startswith("sqlite") else {}
-        self.engine = sa.create_engine(_normalize(url), pool_pre_ping=True, connect_args=connect_args)
+        self.engine = _connect(url)
+        self.auto = self.engine.execution_options(isolation_level="AUTOCOMMIT")     # same pool
         self.pg = self.engine.dialect.name == "postgresql"
         if self.engine.dialect.name == "sqlite":     # off by default there; needed for ON DELETE CASCADE
             sa.event.listen(self.engine, "connect", lambda conn, _: conn.execute("PRAGMA foreign_keys=ON"))
@@ -335,7 +375,7 @@ class PostgresStorage(Storage):
                     c.execute(sa.text(f"ALTER TABLE {table.name} ADD COLUMN {name} {ddl}"))
 
     def _rows(self, query, entity):
-        with self.engine.connect() as c:
+        with self.auto.connect() as c:
             return [entity(**_aware(r)) for r in c.execute(query).mappings().all()]
 
     def _upsert(self, table, key: tuple, values: dict) -> None:
@@ -414,51 +454,51 @@ class PostgresStorage(Storage):
 
     # users
     def by_phone(self, phone):
-        with self.engine.connect() as c:
+        with self.auto.connect() as c:
             row = c.execute(self._user_select().where(users_t.c.phone_index == fc.phone_index(phone), _LIVE)).mappings().first()
         return _row_to_user(row) if row else None
 
     def by_id(self, user_id):
-        with self.engine.connect() as c:
+        with self.auto.connect() as c:
             row = c.execute(self._user_select().where(users_t.c.id == user_id, _LIVE)).mappings().first()
         return _row_to_user(row) if row else None
 
     def add_user(self, user):
-        with self.engine.begin() as c:
+        with self.auto.begin() as c:
             c.execute(sa.insert(users_t).values(**_user_values(user, self._enc)))
 
     def save_user(self, user):
-        with self.engine.begin() as c:
+        with self.auto.begin() as c:
             c.execute(sa.update(users_t).where(users_t.c.id == user.id, _LIVE)
                       .values(**_user_values(user, self._enc, update=True)))
 
     def open_session(self, user_id, sid, jti):
-        with self.engine.begin() as c:
+        with self.auto.begin() as c:
             c.execute(sa.update(users_t).where(users_t.c.id == user_id, _LIVE, users_t.c.blocked.is_(False))
                       .values(active_sid=sid, refresh_jti=jti))
 
     def rotate_refresh(self, user_id, sid, old_jti, new_jti):
         u = users_t.c
-        with self.engine.begin() as c:
+        with self.auto.begin() as c:
             return c.execute(sa.update(users_t)
                              .where(u.id == user_id, u.active_sid == sid, u.refresh_jti == old_jti)
                              .values(refresh_jti=new_jti)).rowcount == 1
 
     def end_session(self, user_id, sid=None):
         this = [] if sid is None else [users_t.c.active_sid == sid]
-        with self.engine.begin() as c:
+        with self.auto.begin() as c:
             c.execute(sa.update(users_t).where(users_t.c.id == user_id, *this)
                       .values(active_sid=None, refresh_jti=None))
 
     def close_account(self, user_id, now):
-        with self.engine.begin() as c:
+        with self.auto.begin() as c:
             return c.execute(sa.update(users_t).where(users_t.c.id == user_id, _LIVE).values(
                 deleted_at=now, active_sid=None, refresh_jti=None,
                 phone_index=f"deleted:{user_id}")).rowcount == 1          # the number may register again
 
     def accounts_to_erase(self, closed_before):
         u = users_t.c
-        with self.engine.connect() as c:
+        with self.auto.connect() as c:
             return list(c.execute(sa.select(u.id).where(u.erased_at.is_(None), u.deleted_at < closed_before)).scalars())
 
     def erase_account(self, user_id, now):
@@ -493,16 +533,16 @@ class PostgresStorage(Storage):
 
     def start_question(self, user_id, question_id, now):
         try:
-            with self.engine.begin() as c:
+            with self.auto.begin() as c:
                 c.execute(sa.insert(quiz_attempts_t).values(user_id=user_id, question_id=question_id, started_at=now))
         except sa.exc.IntegrityError:           # opened before
-            with self.engine.begin() as c:
+            with self.auto.begin() as c:
                 c.execute(sa.update(quiz_attempts_t)
                           .where(self._attempt(user_id, question_id), quiz_attempts_t.c.answered_at.is_not(None))
                           .values(started_at=now))
 
     def question_started_at(self, user_id, question_id):
-        with self.engine.connect() as c:
+        with self.auto.connect() as c:
             at = c.execute(sa.select(quiz_attempts_t.c.started_at)
                            .where(self._attempt(user_id, question_id))).scalar_one_or_none()
         return at.replace(tzinfo=timezone.utc) if at is not None and at.tzinfo is None else at   # SQLite drops the zone
@@ -520,7 +560,7 @@ class PostgresStorage(Storage):
 
     def first_answer(self, user_id, question_id):
         t = quiz_attempts_t.c
-        with self.engine.connect() as c:
+        with self.auto.connect() as c:
             row = c.execute(sa.select(t.answered_at, t.xp)
                             .where(self._attempt(user_id, question_id), t.answered_at.is_not(None))).first()
         if row is None:
@@ -530,7 +570,7 @@ class PostgresStorage(Storage):
 
     def xp_by_question(self, user_id):
         t = quiz_attempts_t.c
-        with self.engine.connect() as c:
+        with self.auto.connect() as c:
             return dict(c.execute(sa.select(t.question_id, t.xp)
                                   .where(t.user_id == user_id, t.answered_at.is_not(None))).tuples().all())
 
@@ -563,12 +603,12 @@ class PostgresStorage(Storage):
 
     def count_audit(self, subject_id, action, since):
         t = audit_log_t.c
-        with self.engine.connect() as c:
+        with self.auto.connect() as c:
             return c.execute(sa.select(sa.func.count()).select_from(audit_log_t)
                              .where(t.subject_id == subject_id, t.action == action, t.created_at >= since)).scalar_one()
 
     def add_arena_win(self, user_id):
-        with self.engine.begin() as c:
+        with self.auto.begin() as c:
             c.execute(sa.update(users_t).where(users_t.c.id == user_id).values(arena_wins=users_t.c.arena_wins + 1))
 
     @staticmethod
@@ -579,20 +619,20 @@ class PostgresStorage(Storage):
 
     def top_candidates(self, major, limit, without):
         u = users_t.c
-        with self.engine.connect() as c:
+        with self.auto.connect() as c:
             rows = c.execute(sa.select(u.full_name, u.current_xp)
                              .where(*self._ranked_users(major), u.id != without)
                              .order_by(u.current_xp.desc(), u.full_name).limit(limit)).all()
         return [(name, xp) for name, xp in rows]
 
     def candidates_above(self, xp, major=None):
-        with self.engine.connect() as c:
+        with self.auto.connect() as c:
             return c.execute(sa.select(sa.func.count()).select_from(users_t)
                              .where(*self._ranked_users(major), users_t.c.current_xp > xp)).scalar_one()
 
     def answer_times(self, user_id, limit):
         t = quiz_attempts_t.c
-        with self.engine.connect() as c:
+        with self.auto.connect() as c:
             rows = c.execute(sa.select(t.started_at, t.answered_at, t.xp)
                              .where(t.user_id == user_id, t.answered_at.is_not(None))
                              .order_by(t.answered_at.desc()).limit(limit)).all()
@@ -600,13 +640,13 @@ class PostgresStorage(Storage):
 
     def xp_since(self, user_id, since):
         t = quiz_attempts_t.c
-        with self.engine.connect() as c:
+        with self.auto.connect() as c:
             return int(c.execute(sa.select(sa.func.coalesce(sa.func.sum(t.xp), 0))
                                  .where(t.user_id == user_id, t.answered_at >= since)).scalar_one())
 
     # reading sessions
     def add_reading(self, session):
-        with self.engine.begin() as c:
+        with self.auto.begin() as c:
             c.execute(sa.insert(reading_sessions_t).values(**vars(session)))
 
     def readings_since(self, user_id, since):
@@ -634,50 +674,50 @@ class PostgresStorage(Storage):
     # majors
     def add_major(self, name):
         m = {"id": f"m-{uuid.uuid4().hex[:6]}", "name": name}
-        with self.engine.begin() as c:
+        with self.auto.begin() as c:
             c.execute(sa.insert(majors_t).values(**m))
         return m
 
     def _dynamic_majors(self) -> List[dict]:
-        with self.engine.connect() as c:
+        with self.auto.connect() as c:
             rows = c.execute(sa.select(majors_t)).mappings().all()
         return [{"id": r["id"], "name": r["name"]} for r in rows]
 
     # AI-made documents
     def get_ai_doc(self, key):
-        with self.engine.connect() as c:
+        with self.auto.connect() as c:
             return c.execute(sa.select(ai_documents_t.c.data).where(ai_documents_t.c.key == key)).scalar_one_or_none()
 
     def put_ai_doc(self, key, data):
         try:
-            with self.engine.begin() as c:
+            with self.auto.begin() as c:
                 c.execute(sa.insert(ai_documents_t).values(key=key, data=data, created_at=datetime.now(timezone.utc)))
         except sa.exc.IntegrityError:
             pass    # already stored: the first version stays
 
     # interview requests
     def add_request(self, req):
-        with self.engine.begin() as c:
+        with self.auto.begin() as c:
             c.execute(sa.insert(requests_t).values(**_req_values(req)))
 
     def get_request(self, request_id):
-        with self.engine.connect() as c:
+        with self.auto.connect() as c:
             row = c.execute(sa.select(requests_t).where(requests_t.c.request_id == request_id,
                                                         _of_live(requests_t.c.candidate_id))).mappings().first()
         return _row_to_req(row) if row else None
 
     def list_requests(self):
-        with self.engine.connect() as c:
+        with self.auto.connect() as c:
             rows = c.execute(sa.select(requests_t).where(_of_live(requests_t.c.candidate_id))).mappings().all()
         return [_row_to_req(r) for r in rows]
 
     def save_request(self, req):
-        with self.engine.begin() as c:
+        with self.auto.begin() as c:
             c.execute(sa.update(requests_t).where(requests_t.c.request_id == req.request_id)
                       .values(**_req_values(req, exclude_id=True)))
 
     def pending_count_for(self, candidate_id):
-        with self.engine.connect() as c:
+        with self.auto.connect() as c:
             n = c.execute(
                 sa.select(sa.func.count()).select_from(requests_t)
                 .where(sa.and_(requests_t.c.candidate_id == candidate_id, requests_t.c.status == "PENDING"))
@@ -686,12 +726,12 @@ class PostgresStorage(Storage):
 
     # vacancies
     def list_vacancies(self):
-        with self.engine.connect() as c:
+        with self.auto.connect() as c:
             rows = c.execute(sa.select(vacancies_t).order_by(vacancies_t.c.seq)).mappings().all()
         return [r["data"] for r in rows]
 
     def get_vacancy(self, vacancy_id):
-        with self.engine.connect() as c:
+        with self.auto.connect() as c:
             row = c.execute(sa.select(vacancies_t).where(vacancies_t.c.id == vacancy_id)).mappings().first()
         return row["data"] if row else None
 
@@ -702,7 +742,7 @@ class PostgresStorage(Storage):
                 c.execute(sa.insert(vacancies_t).values(id=vacancy_id, data=data))
 
     def delete_vacancy(self, vacancy_id):
-        with self.engine.begin() as c:
+        with self.auto.begin() as c:
             deleted = c.execute(sa.delete(vacancies_t).where(vacancies_t.c.id == vacancy_id))
         return deleted.rowcount > 0
 
@@ -713,20 +753,20 @@ class PostgresStorage(Storage):
                 c.execute(sa.insert(vacancy_logos_t).values(vacancy_id=vacancy_id, png=png))
 
     def get_logo(self, vacancy_id):
-        with self.engine.connect() as c:
+        with self.auto.connect() as c:
             return c.execute(sa.select(vacancy_logos_t.c.png).where(vacancy_logos_t.c.vacancy_id == vacancy_id)).scalar()
 
     # job applications
     def add_application(self, a):
         try:
-            with self.engine.begin() as c:
+            with self.auto.begin() as c:
                 c.execute(sa.insert(applications_t).values(**vars(a)))
             return True
         except sa.exc.IntegrityError:           # UNIQUE(vacancy, candidate), or the vacancy was just deleted
             return False
 
     def get_application(self, application_id):
-        with self.engine.connect() as c:
+        with self.auto.connect() as c:
             row = c.execute(sa.select(applications_t).where(
                 applications_t.c.id == application_id, _of_live(applications_t.c.candidate_id))).mappings().first()
         return Application(**dict(row)) if row else None
@@ -736,17 +776,17 @@ class PostgresStorage(Storage):
             _of_live(applications_t.c.candidate_id))
         if candidate_id is not None:
             query = query.where(applications_t.c.candidate_id == candidate_id)
-        with self.engine.connect() as c:
+        with self.auto.connect() as c:
             rows = c.execute(query.order_by(applications_t.c.applied_at.desc())).mappings().all()
         return [Application(**dict(r)) for r in rows]
 
     def set_application_status(self, application_id, status):
-        with self.engine.begin() as c:
+        with self.auto.begin() as c:
             c.execute(sa.update(applications_t).where(applications_t.c.id == application_id).values(status=status))
 
     # change log
     def add_audit(self, entry):
-        with self.engine.begin() as c:
+        with self.auto.begin() as c:
             c.execute(sa.insert(audit_log_t).values(**vars(entry)))
 
     def audit_log(self, limit=200):
@@ -754,20 +794,20 @@ class PostgresStorage(Storage):
 
     # login audit log
     def add_login_event(self, e):
-        with self.engine.begin() as c:
+        with self.auto.begin() as c:
             c.execute(sa.insert(login_events_t).values(
                 id=e.id, user_id=e.user_id, phone_index=e.phone_index, ip=e.ip,
                 user_agent=e.user_agent, channel=e.channel, success=e.success,
                 reason=e.reason, device_id=e.device_id, created_at=e.created_at))
 
     def login_events_for(self, user_id, limit=10):
-        with self.engine.connect() as c:
+        with self.auto.connect() as c:
             rows = c.execute(sa.select(login_events_t).where(login_events_t.c.user_id == user_id)
                              .order_by(login_events_t.c.created_at.desc()).limit(limit)).mappings().all()
         return [LoginEvent(**dict(r)) for r in rows]
 
     def failed_logins_since(self, phone_index, since):
-        with self.engine.connect() as c:
+        with self.auto.connect() as c:
             n = c.execute(sa.select(sa.func.count()).select_from(login_events_t).where(sa.and_(
                 login_events_t.c.phone_index == phone_index,
                 login_events_t.c.success.is_(False),
@@ -781,14 +821,14 @@ class PostgresStorage(Storage):
 
     # fraud events
     def add_fraud_event(self, event):
-        with self.engine.begin() as c:
+        with self.auto.begin() as c:
             c.execute(sa.insert(fraud_events_t).values(**vars(event)))
 
     def get_fraud_event(self, event_id):
         return next(iter(self._rows(sa.select(fraud_events_t).where(fraud_events_t.c.id == event_id), FraudEvent)), None)
 
     def save_fraud_event(self, event):
-        with self.engine.begin() as c:
+        with self.auto.begin() as c:
             c.execute(sa.update(fraud_events_t).where(fraud_events_t.c.id == event.id).values(**vars(event)))
 
     def fraud_events(self, since, **where):
@@ -798,7 +838,7 @@ class PostgresStorage(Storage):
 
     def set_blocked(self, user_id, blocked, reason=""):
         ended = {"active_sid": None, "refresh_jti": None} if blocked else {}
-        with self.engine.begin() as c:
+        with self.auto.begin() as c:
             c.execute(sa.update(users_t).where(users_t.c.id == user_id, _LIVE).values(blocked=blocked, block_reason=reason, **ended))
 
     # resumes
@@ -811,18 +851,18 @@ class PostgresStorage(Storage):
                 c.execute(sa.insert(resumes_t).values(user_id=r.user_id, **values))
 
     def get_resume(self, user_id):
-        with self.engine.connect() as c:
+        with self.auto.connect() as c:
             row = c.execute(sa.select(resumes_t).where(resumes_t.c.user_id == user_id)).mappings().first()
         return Resume(**dict(row)) if row else None
 
     def delete_resume(self, user_id):
-        with self.engine.begin() as c:
+        with self.auto.begin() as c:
             deleted = c.execute(sa.delete(resumes_t).where(resumes_t.c.user_id == user_id))
         return deleted.rowcount > 0
 
     # password resets
     def get_reset(self, phone_index):
-        with self.engine.connect() as c:
+        with self.auto.connect() as c:
             row = c.execute(sa.select(password_resets_t)
                             .where(password_resets_t.c.phone_index == phone_index)).mappings().first()
         return PasswordReset(**dict(row)) if row else None
@@ -837,5 +877,5 @@ class PostgresStorage(Storage):
                 c.execute(sa.insert(password_resets_t).values(phone_index=r.phone_index, **values))
 
     def delete_reset(self, phone_index):
-        with self.engine.begin() as c:
+        with self.auto.begin() as c:
             c.execute(sa.delete(password_resets_t).where(password_resets_t.c.phone_index == phone_index))

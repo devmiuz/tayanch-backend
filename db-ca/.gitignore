@@ -1,0 +1,4 @@
+# The certificate that the database server is checked against goes here on the EC2 host
+# as db.crt. It never comes from the repository.
+*
+!.gitignore
